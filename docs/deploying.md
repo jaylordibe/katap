@@ -12,36 +12,26 @@ settings. Those live with Katap on the server.
 
 ## 1. Package the application
 
-The repository needs a `Dockerfile`. What each type of component expects from its
-image:
+The repository needs a `Dockerfile`. What the image must do depends on the
+component's type:
 
-| Type | Must | Official starting point |
-|---|---|---|
-| `nestjs-api` | Build from [nestjs-api](https://github.com/jaylordibe/nestjs-api): a runtime image (the last stage) and a `migrate` target | Its own `Dockerfile` |
-| `laravel-api` | Build from [laravel-api](https://github.com/jaylordibe/laravel-api) | Its own `Dockerfile` |
-| `node-ssr` (Next.js) | Listen on `0.0.0.0:3000`, answer `/` with 200 without a redirect, contain `wget` | Next.js's [`with-docker` example](https://github.com/vercel/next.js/tree/canary/examples/with-docker) (`output: "standalone"`), or Docker's [Next.js guide](https://docs.docker.com/guides/nextjs/containerize/) |
-| `spa` (Angular, React, Vue) | Serve the built files on port 80, answer unknown paths with `index.html`, contain `wget` | Docker's guides for [Angular](https://docs.docker.com/guides/angular/containerize/), [React](https://docs.docker.com/guides/reactjs/containerize/) and [Vue](https://docs.docker.com/guides/vuejs/containerize/): build with Node, serve with nginx |
-
-The `nestjs-api` and `laravel-api` templates are written for those two starter
-repositories; an arbitrary NestJS or Laravel image does not meet their contract.
-More detail: [What each template expects from an image](reference.md#what-each-template-expects-from-an-image).
+| Type | Its image |
+|---|---|
+| `spa` (Angular, React, Vue) | [Publishing a SPA image](reference.md#publishing-a-spa-image) |
+| `node-ssr` (Next.js and the like) | [Publishing a server-rendered image](reference.md#publishing-a-server-rendered-image) |
+| `nestjs-api-starter`, `laravel-api-starter` | Built from its starter repository: [Presets](presets.md) |
+| `service` | Any HTTP image: [A service of your own](projects-file.md#a-service-of-your-own) |
 
 ## 2. The workflow
 
 The repository's workflow builds and pushes the image, then deploys it with one
 pinned `jaylordibe/katap` step. Use whichever fits:
 
-- **A repository made from laravel-api or nestjs-api** already builds, scans and
-  pushes in `.github/workflows/publish-image.yml`. Add the example's `deploy` and
-  `deploy-staging` jobs at the end of that file, as they are (a nestjs-api
-  uncomments their `migrate-image` line), and set the repository variable
-  `PUBLISH_ENABLED` to `true`. Its `publish` job outputs the pushed digests the
-  jobs read; a copy made before it did takes those `outputs:` lines from the
-  starter's current `publish-image.yml`.
+- **A repository made from nestjs-api or laravel-api** already builds, scans and
+  pushes: add the deploy jobs as [The starters' workflow](presets.md#the-starters-workflow) says.
 - **Any other repository** copies
   [`examples/github-workflow.yml`](../examples/github-workflow.yml) to
-  `.github/workflows/`, unchanged (a nestjs-api-style image uncomments its migrate
-  lines). It is GitHub's standard workflow from
+  `.github/workflows/`, unchanged. It is GitHub's standard workflow from
   [Publishing Docker images](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images),
   plus the deploy jobs:
   - checkout, Buildx, log in to GHCR with the job's own token;
@@ -106,7 +96,7 @@ Each deploy job in [`examples/github-workflow.yml`](../examples/github-workflow.
 holds one `jaylordibe/katap` step. Its inputs are the repository's secrets and
 variables of step 3, and the image the `publish` job pushed, by digest.
 
-- **Pinned by commit,** never by a tag: the step receives the deploy key, and a tag can be moved. With Dependabot's `github-actions` updates on (a `.github/dependabot.yml`), the pin moves to each new Katap release; any release from v2.0.3 of your server's major version works with it (`katap deploy-key` names the major). See [Updating Katap](updating.md).
+- **Pinned by commit,** never by a tag: the step receives the deploy key, and a tag can be moved. With Dependabot's `github-actions` updates on (a `.github/dependabot.yml`), the pin moves to each new Katap release. Any pin from v2.0.3 on works with a v2 or v3 server: see [Updating Katap](updating.md).
 - **Private images need nothing extra.** The step hands the server its job's own GitHub token, on the SSH connection's input, for the one pull. It is never stored, and it expires with the job. Each deploy job holds only `permissions: packages: read`: the server receives what the token may do.
 - **The deploy keeps running on the server** if the workflow is cancelled or the connection drops. Its log is in `/srv/state/.dispatch/<project>/`.
 
@@ -116,19 +106,17 @@ In this order:
 
 1. **The API first.** A frontend that calls it from the server (`node-ssr`) may
    fail its health check while the API is missing.
-2. **Its first accounts**, once, on the server:
-   - **laravel-api:** create the Passport personal access client, which sign-in needs:
-     ```bash
-     katap run shop api-artisan passport:client --personal --name='API Personal Access Client' --provider=users --no-interaction
-     ```
-     Never run `db:seed` or `UserSeeder` in production: it creates test users with a published password.
-   - **nestjs-api:** for a component named `api`, `katap run shop api-migrate yarn prisma:seed` creates the admin from `SEED_ADMIN_*` and an ordinary account from `SEED_USER_*`. Running it again leaves both as they are.
+2. **Its first accounts**, once, on the server, as its preset says:
+   [nestjs-api-starter](presets.md#nestjs-api-starter) or
+   [laravel-api-starter](presets.md#laravel-api-starter).
 3. **Then the frontend.**
 
-**A deploy that fails** says why it stopped. A refusal (an empty setting, a
-key for another component, an image it could not pull) names the cause and
-changes nothing. A release that never becomes healthy is rolled back, and the
-failure prints the command that shows why, to run on the server:
+**A deploy that fails** says why it stopped. A refusal (an empty setting, a key
+for another component, an image it could not pull) names the cause and changes
+nothing. A new release that never becomes healthy, or fails its smoke check, never
+takes over: the release before it keeps serving, untouched. One that fails after
+taking over, in a worker, is rolled back. The failure prints the command that
+shows why, to run on the server:
 
 ```bash
 sudo docker compose -p shop logs --tail=80 api

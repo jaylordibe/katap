@@ -4,8 +4,13 @@
 # What the image must do (docs/reference.md, "Publishing a server-rendered image"):
 #   - listen on 0.0.0.0:3000 and answer `/` with 200;
 #   - contain `wget` (any alpine-based Node image does), or replace the healthcheck.
-# Server-side calls to an API in the same project can use its internal address
-# (http://<component>:<port>) on the project network instead of the public URL.
+# Calling an API of the same project from the server (docs/reference.md, "Trusted
+# proxies"): use http://<project>-<component>:<port>, a name that exists only on
+# this project's own network, and pass on the X-Forwarded-For header the request
+# arrived with, unchanged. Katap gives this component two fixed addresses there,
+# and the project's APIs trust them ({trusted_proxies}), so each visitor keeps
+# their own address in the API's rate limits and logs. Behind Cloudflare, pass on
+# CF-Connecting-IP and CF-IPCountry too; outside it the edge removes them.
 
 services:
   __C__:
@@ -13,8 +18,11 @@ services:
     env_file:
       - ${KATAP_SECRETS}/__C__.env
     restart: unless-stopped
+    cap_drop: [ALL]
     mem_limit: 512m
-    cap_drop: [NET_RAW]
+    memswap_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
     security_opt:
       - no-new-privileges:true
     logging:
@@ -29,13 +37,3 @@ services:
       retries: 3
       start_period: 30s
       start_interval: 2s
-    networks:
-      default: {}
-      edge:
-        aliases:
-          - ${KATAP_PROJECT}-__C__
-
-networks:
-  edge:
-    name: katap-edge
-    external: true

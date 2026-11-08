@@ -1,0 +1,5 @@
+# The SSH keys that sign Katap release tags, as an OpenSSH allowed-signers file:
+#   <name> namespaces="git" ssh-ed25519 AAAA...
+# install.sh embeds the same lines (RELEASE_SIGNERS) to pin them at a first install;
+# a release signed by a key listed here may list the keys after it
+# (docs/releasing.md).

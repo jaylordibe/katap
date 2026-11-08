@@ -1,0 +1,9 @@
+# Global options in Cloudflare mode. The only peer is the tunnel's connector,
+# cloudflared, at its fixed address on the edge's own network: Caddy believes the
+# client address it passes in CF-Connecting-IP from that address alone, and never a
+# value from anyone else (strict: the rightmost untrusted entry, not the leftmost).
+servers {
+	trusted_proxies static {$CLOUDFLARED_IP}/32
+	client_ip_headers CF-Connecting-IP
+	trusted_proxies_strict
+}

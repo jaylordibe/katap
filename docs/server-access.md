@@ -29,6 +29,19 @@ administrator needs your public key in its `~/.ssh/authorized_keys` and `sudo`;
 on Ubuntu and Debian, the `sudo` group gives it. `katap` uses `sudo` to run as
 the deploy user, and asks for the password when the account has one.
 
+**The installer hardens SSH** once that account or root has an `authorized_keys`
+file, the proof that key login works: password and keyboard-interactive login go
+off, and root may log in by key only. Without such a file it leaves `sshd` as it
+is, and says so. `--no-harden-ssh` leaves it as it is regardless:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jaylordibe/katap/main/install.sh | sudo bash -s -- --no-harden-ssh
+```
+
+The firewall (ufw) also rate-limits new SSH connections: six in 30 seconds from
+one address. Many deploys at once from one runner address can be refused for it;
+re-run the ones refused.
+
 ## 2. A non-default key: `~/.ssh/config`
 
 *Where: your computer.* Name the server once:

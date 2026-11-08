@@ -29,11 +29,13 @@ services:
       QUEUE_WORKER_ENABLED: 'true'
     restart: unless-stopped
     logging: *__C__-logging
-    cap_drop: [NET_RAW]
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
     mem_limit: 512m
     memswap_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
     # Above the worker's 25s drain budget (WORKER_SHUTDOWN_TIMEOUT_MILLISECONDS),
     # so a shutdown reports what it abandoned instead of being killed mid-job.
     stop_grace_period: 40s
@@ -50,11 +52,6 @@ services:
         condition: service_healthy
       __C__-redis:
         condition: service_healthy
-    networks:
-      default: {}
-      edge:
-        aliases:
-          - ${KATAP_PROJECT}-__C__
 
   __C__-migrate:
     image: ${IMAGE___CU___MIGRATE:-registry.invalid/katap/unreleased@sha256:0000000000000000000000000000000000000000000000000000000000000000}
@@ -64,16 +61,28 @@ services:
     restart: 'no'
     init: true
     logging: *__C__-logging
-    cap_drop: [NET_RAW]
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
     depends_on:
       __C__-db:
         condition: service_healthy
 
   __C__-db:
     image: postgres:18.6@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336
-    cap_drop: [NET_RAW]
+    # The image starts as root to set up its data directory, then runs as postgres.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
     restart: unless-stopped
     logging: *__C__-logging
     shm_size: 256mb
@@ -89,7 +98,7 @@ services:
       - ${KATAP_ROOT}/lib/app-database.sql:/katap/app-database.sql:ro
     healthcheck:
       # Over TCP: the image's first-start temporary server answers on the socket only.
-      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U postgres -d app']
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U postgres -d "$${APP_DB_NAME:-app}"']
       interval: 5s
       timeout: 5s
       retries: 20
@@ -97,12 +106,22 @@ services:
 
   __C__-redis:
     image: redis:8.6.7-alpine@sha256:ac2da09bc822f325a9f68f533120b86fa39c1b8db46b3aa7c1bbea7fdfd4fcba
-    cap_drop: [NET_RAW]
+    # Through the image's own entrypoint: as root it takes ownership of its data
+    # (CHOWN, and DAC_OVERRIDE and FOWNER to reach into a directory Redis wrote as
+    # root under Katap v2), then runs Redis as the redis user (SETUID, SETGID).
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
     restart: unless-stopped
     logging: *__C__-logging
     env_file:
       - ${KATAP_SECRETS}/__C__.redis.env
-    command: ['sh', '-c', 'exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes']
+    command: ['sh', '-c', 'find /data ! -user redis -exec chown redis {} + ; exec docker-entrypoint.sh redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes']
     volumes:
       - __C__-redis:/data
     healthcheck:
@@ -110,11 +129,6 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
-
-networks:
-  edge:
-    name: katap-edge
-    external: true
 
 volumes:
   __C__-db:

@@ -1,0 +1,2 @@
+# Global options in acme mode: none. Anyone may connect, so Caddy trusts no proxy:
+# the client address is the peer it sees.

@@ -7,19 +7,22 @@ every project; `docker` needs `sudo` from your own account.
 |---|---|
 | Add a project or component | Add it to `/srv/katap.json` (as root), then `katap apply`; see [The projects file](projects-file.md) |
 | Roll back | `katap rollback shop api`: back to the release before the one serving; run it again to go further back. The newest release of each component and the 5 before it stay on the server (`KATAP_RELEASES_KEPT`), so rolling back to them needs no registry; further back, a private image needs a registry login (see [Troubleshooting](troubleshooting.md#deploying)). It never runs migrations backwards, so keep migrations expand-only. It never goes forward, past the release serving: deploy that one instead |
-| One-off command | `katap run shop api-artisan <args>`: as the application user, never root |
+| Apply a changed setting | `katap redeploy shop api`: restarts it on the release it serves, with no downtime ([When a change takes effect](projects-file.md#when-a-change-takes-effect)) |
+| One-off command | `katap run shop api-artisan <args>`: in a one-shot service, as its image's user |
 | Logs / status | `sudo docker compose -p shop logs -f api` · `sudo docker ps --filter label=com.docker.compose.project=shop` (running containers only; check every expected service appears) |
 | Back up now | `katap backup shop`. Also nightly, by timer; 14 of each kind are kept per component (`KATAP_BACKUP_KEEP`) |
 | Off-server copies | Not on by default; see [What a backup covers](#what-a-backup-covers) |
 | Restore | `katap restore shop api /srv/backups/shop/<file>.dump --confirm shop` |
-| Change a site | Edit `/srv/projects/<project>/site.caddy`, then `katap edge reload` |
-| Change the TLS mode or edge address | Set it in `/srv/edge/edge.env` (it overrides `edge/edge.env` key by key), then `katap edge up` |
+| Change a site | Its names: `domains` and `redirect` in `/srv/katap.json`, then `katap apply`. Its headers or access rules: `/srv/projects/<project>/<component>.caddy`, then `katap edge reload` ([Site extras](projects-file.md#site-extras)) |
+| Change the TLS mode | `katap edge cloudflare` or `katap edge acme` ([Cloudflare mode](reference.md#cloudflare-mode)) |
+| Change the edge's addresses | Set them in `/srv/edge/edge.env` (it overrides `edge/edge.env` key by key), then `katap edge up` |
 | Scheduled work | Each project's per-minute run is cut off after 10 minutes (`KATAP_CRON_TIMEOUT`); put long work on the queue |
 | Free disk space | `katap images prune`: removes images no release needs. Also nightly, after the backups; a project busy at that moment keeps its images until the next night |
 | Upgrade Katap | Run the installer again; see [Updating Katap](updating.md) |
 
-Back up `/srv/katap.json`, `/srv/projects` and `/srv/secrets` together, or keep the
-first two in a repository of your own. Never edit files in `/srv/katap`: a deploy
+Back up `/srv/katap.json`, `/srv/projects`, `/srv/secrets`, `/srv/edge` and
+`/srv/state/networks.json` together, or keep the first two in a repository of your
+own. Never edit files in `/srv/katap`: a deploy
 refuses to run while the tool has local modifications.
 
 ## What a backup covers
@@ -37,7 +40,7 @@ database (14 of each kind) keep their releases on the disk. Set
 It does not cover:
 - Redis (queues, caches, sessions);
 - files the application writes inside its containers or to other Docker volumes. Keep uploads in object storage;
-- `/srv/secrets`, `/srv/katap.json`, `/srv/projects`, `/etc/katap` or Caddy's certificates.
+- `/srv/secrets`, `/srv/katap.json`, `/srv/projects`, `/srv/edge`, `/srv/state`, `/etc/katap`, or Caddy's certificates and access log.
 
 Those need their own copies: keep `/srv/secrets` and the project files somewhere
 safe, and the uploads in object storage. A disk snapshot from your provider copies
@@ -56,7 +59,7 @@ the `deploy` user, into `$KATAP_RCLONE_REMOTE/<project>/`.
    ```bash
    sudo -v ; curl https://rclone.org/install.sh | sudo bash
    ```
-2. **Create a storage credential** at your provider. It needs read, list and write access to one bucket, and nothing administrative. Katap's copies never delete anything.
+2. **Create a storage credential** at your provider, for these copies alone. It needs read, list and write access to one bucket, and nothing that deletes or administers: Katap's copies never delete anything. Turn on the bucket's object versioning or a retention policy too, so that even a credential that can overwrite cannot destroy earlier copies. On Google Cloud: [Backups to Cloud Storage](gcp.md#backups-to-cloud-storage).
 3. **Configure two remotes as `deploy`.** *Server SSH session.* The configuration goes to `/home/deploy/.config/rclone/rclone.conf`, where the backups look for it.
    ```bash
    sudo -iu deploy rclone config
@@ -113,13 +116,13 @@ Yes, for side projects, internal tools and low-traffic products. There are two c
 
   | Component | RAM |
   |---|---|
-  | laravel-api API (php-fpm, up to 20 workers in the base image) | 150 MB idle, up to ~1 GB (`mem_limit`) |
-  | laravel-api Horizon worker | 100–300 MB |
-  | nestjs-api | 150–400 MB |
+  | laravel-api-starter API (php-fpm, up to 20 workers in the base image) | 150 MB idle, up to ~1 GB (`mem_limit`) |
+  | laravel-api-starter Horizon worker | 100–300 MB |
+  | nestjs-api-starter | 150–400 MB |
   | PostgreSQL / Redis, per project | 50–100 MB / ~10 MB |
   | spa / Caddy | ~10 MB / ~30 MB |
 
-  A 4 GB VPS holds two or three small projects. Lower `mem_limit` in a project's compose file to fit more. When a project outgrows its share, move it to its own server or a managed database; its images and settings go with it unchanged.
+  A 4 GB VPS holds two or three small projects. Lower `mem_limit` in a project's compose file to fit more. A deploy runs the new release beside the old one, so keep the largest served service's `mem_limit` free as well. When a project outgrows its share, move it to its own server or a managed database; its images and settings go with it unchanged.
 
 ## What a deploy does
 
@@ -131,28 +134,39 @@ schema, and use the pre-deploy dump with `restore` when that isn't enough.
 | Step | What happens | If it fails |
 |---|---|---|
 | **Admit** | The key's forced command allows only its own component. One dispatch of a component at a time, and not again within a minute of the last | Refused; nothing changed |
-| **Validate** | The tool is the installed release; the component's `.conf` matches `katap.json`; the digest belongs to its `image=`; no required secret is blank | Refused; nothing changed |
+| **Validate** | The tool is the installed release; the project meets the contract; the component's `.conf` matches `katap.json`; the digest belongs to its `image=`; no required secret is blank | Refused; nothing changed |
 | **Pull** | `docker pull` by digest, only if the image isn't on the server already. A private image is pulled with the deploy's own GitHub Actions token, never stored | Refused; nothing changed |
 | **Dump** | `pg_dump` of the component's database, kept with the nightly dumps | Refused; nothing changed |
-| **Migrate** | One-shots in order. Laravel: `migrate`, then `permissions`. Nest: the migrate image (Prisma deploy + RBAC sync) | The current release keeps serving; migrations that already ran stay applied |
-| **Roll out** | Services recreated in order (Laravel: worker, then API), waiting for each healthcheck. Caddy holds requests across the swap | **Automatic rollback** to the previous images; the schema stays migrated. On a component's first deploy there is nothing to roll back to. If the rollback itself fails, the log says `ROLLBACK FAILED` and the component may be down |
-| **Smoke check** | An HTTP check from inside the project network: 200, the expected body, no redirects followed | **Automatic rollback** |
+| **Migrate** | The `predeploy=` one-shots, in order, from the new release ([Presets](presets.md) says what each runs) | The current release keeps serving; migrations that already ran stay applied |
+| **Start** | A copy an interrupted rollout left behind (running, without the alias) is removed. A new copy of the served container (the service named after the component) starts beside the one serving, once the server has memory for it, and must become healthy on its own health check, whatever the serving copy's | The new copy is removed; the current release keeps serving, untouched |
+| **Smoke check** | The new copy joins the project's network without its alias, so it takes no traffic yet, and is checked by its container name: 200, the expected body, no redirects followed | The same: removed, and the current release keeps serving |
+| **Take over** | The new copy takes the alias `<project>-<component>`, which Caddy proxies to; the old copy stops, its grace period finishing what it was serving. Caddy retries a GET request caught by the old copy stopping, for up to 30 seconds; another request in flight on it can fail | — |
+| **Workers** | The other services in `rollout=` (a worker) are recreated with the new release, each waiting for its health check | **Automatic rollback** to the previous release, the same way; the schema stays migrated. If the rollback itself fails, the log says so and the component may be down |
 | **Record** | The release joins the project's history | — |
+
+A first deploy has no release to keep serving: a failure leaves the component
+without one. If a worker fails after its new API took over, the API is withdrawn
+too, so nothing unrecorded serves. It takes no pre-deploy dump either, because it has no data yet. A
+released component whose database volume is missing is refused before anything
+starts: Katap never starts an empty database in its place. No step reloads the
+edge.
 
 The action then checks the public URL with the same smoke check. A failure there
 fails the workflow, but the new release stays serving: nothing rolls back. The
-first deploy of a component takes no pre-deploy dump, because it has no data yet.
-The deploy runs
-detached on the server, so a cancelled workflow or a dropped connection never stops
-it halfway. Its log is in `/srv/state/.dispatch/<project>/`.
+deploy runs detached on the server, so a cancelled workflow or a dropped
+connection never stops it halfway. Its log is in `/srv/state/.dispatch/<project>/`.
+
+`katap rollback` and `katap redeploy` take the same steps from **Start** on, with
+no dump and no migrations.
 
 ## Restoring
 
 `restore` puts back the database **and the release that was serving when the dump
 was taken**. It stops the component and dumps the current data first. It restores
 into a new database and swaps it in only when complete, so a failed restore changes
-nothing. It also empties the component's Redis, whose queued jobs and caches
-described the replaced data.
+nothing. It also empties the component's Redis (the service its `.conf` names in
+`redis=`), whose queued jobs and caches described the replaced data. Then it
+brings the release back as a deploy would, from **Start** on.
 
 That release's images are kept on the server for as long as a dump on the server
 names them. A dump copied back from off-server, or one restored on a rebuilt
@@ -196,22 +210,23 @@ on a project: it removes every volume of every component in it.
 
 ### What restore does on the new cluster
 
-On first start, the new cluster creates the `app` role and the `app` database from
-the passwords in `/srv/secrets/<project>/<component>.db.env`. `katap restore` then,
-in order:
+On first start, the new cluster creates the application's role and database,
+named by `APP_DB_USER` and `APP_DB_NAME` in `/srv/secrets/<project>/<component>.db.env`
+(`app` and `app` for every preset), with the passwords there. `katap restore`
+then, in order:
 
 1. stops the component's `rollout=` services;
 2. dumps the new, still empty database as a safety copy;
-3. builds `app_restore` with `lib/app-database.sql` and restores the dump into it as the `postgres` superuser, in one transaction;
-4. swaps it in as `app`;
+3. builds `<name>_restore` with `lib/app-database.sql` and restores the dump into it connected as `postgres` and run as the application's role (`--no-owner --role`), in one transaction, with every object owned by the application's role (`pg_restore --no-owner --role=<user>`);
+4. swaps it in under the database's name;
 5. records the release named in the dump's `.images` file;
 6. empties the component's Redis;
-7. rolls the release out again, waiting for healthchecks and the smoke check.
+7. rolls the release out again, waiting for health checks and the smoke check.
 
 ### Limits to plan for
 
 - **Dump version.** The dump comes from the old server's own `pg_dump`. PostgreSQL accepts that, but recommends dumping with the newer version's `pg_dump` for upgrades. Katap has no way to do that, so rehearse.
-- **What the dump holds.** Only the `app` database. Roles other than `app`, and settings made with `ALTER DATABASE … SET` or `ALTER ROLE … SET`, aren't included and must be recreated by hand.
+- **What the dump holds.** Only the application's database. Other roles, and settings made with `ALTER DATABASE … SET` or `ALTER ROLE … SET`, aren't included and must be recreated by hand.
 - **Extensions.** Every extension in the database must exist in the new image. The official image ships PostgreSQL's contrib modules; others, such as PostGIS or pgvector, don't.
 - **A failed restore restarts the application on the new, empty database.** Restore's failure path brings the release back up against the database it just failed to fill. If step 7 fails, go straight to [If the upgrade fails](#if-the-upgrade-fails).
 - **Queued jobs are lost.** Restore empties Redis, so drain the queue before step 3.
@@ -236,7 +251,7 @@ the deploy user (after `sudo -iu deploy`).
 - Find the new image's digest (*server, either user*): `docker buildx imagetools inspect postgres:19.1` prints a `Digest:` line.
 - Check where the new image keeps its data: `docker image inspect <new image> --format '{{json .Config.Volumes}} {{.Config.Env}}'`. Both the declared volume and `PGDATA` must be at or under `/var/lib/postgresql`, where Katap mounts the named volume, as in `postgres:18`. An image that declares its volume elsewhere (`postgres:17` and earlier use `/var/lib/postgresql/data`) would put the cluster in an anonymous volume, outside Katap's named volume. Those data can be lost when the container is replaced, for example when its image changes.
 - Check what writes to this database (*server*): `grep -E '^(rollout|cron|predeploy|backup)=' /srv/projects/<project>/<component>.conf`.
-  - `rollout=` lists the long-running services: for laravel-api, `<component>-worker <component>`; for nestjs-api, `<component>`, which runs its queue worker in-process.
+  - `rollout=` lists the long-running services: for laravel-api-starter, `<component>-worker <component>`; for nestjs-api-starter, `<component>`, which runs its queue worker in-process.
   - `cron=` is the per-minute scheduler.
   - `predeploy=` runs only during deploys.
   - Other components normally have databases of their own.
@@ -272,22 +287,25 @@ Compose with exactly the files, settings and image digests `bin/katap` uses:
 ```bash
 sudo -iu deploy
 P=shop C=api                      # <project> and <component>
+DB="$(sed -n 's/^APP_DB_NAME=//p' /srv/secrets/"$P"/"$C".db.env)"; DB="${DB:-app}"
 kcompose() {
     local files=() f
-    for f in /srv/projects/"$P"/*.yml; do files+=(-f "$f"); done
+    for f in /srv/state/"$P"/generated/*.yml /srv/projects/"$P"/*.yml; do
+        [ -e "$f" ] && files+=(-f "$f")
+    done
     KATAP_ROOT=/srv/katap KATAP_PROJECT="$P" KATAP_SECRETS=/srv/secrets/"$P" \
         docker compose --project-name "$P" --project-directory /srv/projects/"$P" \
         --env-file /srv/state/"$P"/images.env "${files[@]}" "$@"
 }
 ```
 
-Stop the API first, so no new requests or jobs arrive:
+Stop the API first (every copy of it), so no new requests or jobs arrive:
 
 ```bash
 kcompose stop "$C"
 ```
 
-For laravel-api, wait until the queue is empty, then stop the worker. How you
+For laravel-api-starter, wait until the queue is empty, then stop the worker. How you
 check the queue depends on your application.
 
 ```bash
@@ -332,7 +350,7 @@ upgrade from.
 
 `katap backup` dumps every component of the project that has a database, and fails
 if any of them fails. Note a
-few row counts too (`kcompose exec -T "$C-db" psql -U postgres -d app -Atc 'select
+few row counts too (`kcompose exec -T "$C-db" psql -U postgres -d "$DB" -Atc 'select
 count(*) from users'`), so you can compare them after the restore.
 
 *Your computer.* Copy the dump, its `.images` file and the project's secrets
@@ -381,7 +399,7 @@ diff /srv/projects/"$P"/"$C".yml.before-upgrade /srv/projects/"$P"/"$C".yml
 
 ```bash
 if kcompose up -d --wait --wait-timeout 300 "$C-db"; then
-    kcompose exec -T "$C-db" psql -U postgres -d app -Atc 'select version()'
+    kcompose exec -T "$C-db" psql -U postgres -d "$DB" -Atc 'select version()'
     docker volume ls --filter name="${P}_${C}-db"     # the old volume is still there
 else
     echo "STOP: the new database did not become healthy; see If the upgrade fails"
@@ -435,12 +453,10 @@ The old volume still holds the cluster exactly as it was at step 4. *Server, as
 the deploy user*, with the helper from step 3:
 
 ```bash
-kcompose stop "$C" "$C-worker"          # nestjs-api: "$C" only
+kcompose stop "$C" "$C-worker"          # nestjs-api-starter: "$C" only
 cp /srv/projects/"$P"/"$C".yml.before-upgrade /srv/projects/"$P"/"$C".yml
 if kcompose up -d --wait --wait-timeout 300 "$C-db"; then     # the old image on the old volume
-    for s in $(sed -n 's/^rollout=//p' /srv/projects/"$P"/"$C".conf); do
-        kcompose up -d --wait --wait-timeout 300 "$s" || { echo "STOP: $s did not become healthy"; break; }
-    done
+    /srv/katap/bin/katap redeploy "$P" "$C" || echo "STOP: the release did not come back healthy"
 else
     echo "STOP: the old database did not start; check: kcompose logs --tail=100 $C-db"
 fi

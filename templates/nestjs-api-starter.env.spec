@@ -3,11 +3,15 @@
 # start in production with anything missing; the full list, with what each value
 # means, is nestjs-api's docs/deployment/README.md. Fill every `required` value on
 # the host before the first deploy: `katap deploy` refuses while one is empty.
-# `frontend:url` and `frontend:origins` come from the project's one spa or
-# node-ssr component with domains; with none or several they are `required` too.
+# `frontend:url` and `frontend:origins` come from the project's one frontend (a spa,
+# a node-ssr, or a service with "frontend": true) with domains; with none or several they are `required` too.
 
 [db]
 POSTGRES_PASSWORD=hex:32
+# The application's database and role, made once at the database's first start;
+# backup and restore read them. Never change them after the first deploy.
+APP_DB_NAME=literal:app
+APP_DB_USER=literal:app
 APP_DB_PASSWORD=hex:32
 
 [redis]
@@ -24,19 +28,21 @@ CORS_ORIGIN=frontend:origins
 # and audience of its tokens.
 SERVICE_NAME=literal:{project}
 # The connection DATABASE_URL names, piece by piece: the application validates both.
-DB_USER=literal:app
+DB_USER=same:APP_DB_USER
 DB_PASSWORD=same:APP_DB_PASSWORD
 DB_HOST=literal:__C__-db
 DB_PORT=literal:5432
-DB_NAME=literal:app
-DATABASE_URL=literal:postgresql://app:{secret:APP_DB_PASSWORD}@__C__-db:5432/app?schema=public
+DB_NAME=same:APP_DB_NAME
+DATABASE_URL=literal:postgresql://{secret:APP_DB_USER}:{secret:APP_DB_PASSWORD}@__C__-db:5432/{secret:APP_DB_NAME}?schema=public
 REDIS_HOST=literal:__C__-redis
 REDIS_PORT=literal:6379
 REDIS_PASSWORD=same:REDIS_PASSWORD
 REDIS_URL=literal:redis://default:{secret:REDIS_PASSWORD}@__C__-redis:6379
 JWT_SECRET=hex:48
-# The one proxy hop whose X-Forwarded-For is believed: the edge's fixed address.
-TRUST_PROXY=literal:{caddy_ip}
+# The proxy hops whose X-Forwarded-For is believed: the edge's address on this
+# project's network, and the fixed addresses of the project's server-rendered web
+# apps. Kept current by every `katap apply` (docs/reference.md, "Trusted proxies").
+TRUST_PROXY=literal:{trusted_proxies}
 # Cloudflare's headers are trustworthy only when the edge admits nothing else.
 TRUST_CLOUDFLARE_HEADERS=literal:{cloudflare}
 EMAIL_PROVIDER=required

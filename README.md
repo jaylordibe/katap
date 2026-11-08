@@ -39,13 +39,14 @@ plan, private repositories included.
 | Holds no deployment files | Each component's settings and secrets |
 
 Several projects share the server, each with its own database, Redis and
-network. Only the edge (Caddy) is reachable from the internet.
+network. Only the edge (Caddy) is reachable from the internet, and a deploy
+switches to the new release only once it is healthy.
 
 ## Before you start
 
 - **A server:** Ubuntu 24.04 or Debian 12, x86-64, with a public, static IPv4 address. A 4 GB server holds two or three small projects ([sizing](docs/operations.md#is-one-server-enough)).
 - **SSH access** to it as `root`, or as a user with `sudo` ([Server access and identity](docs/server-access.md)). SSH must listen on port 22.
-- **Its cloud firewall** allows 22, 80 and 443: port 22 also for GitHub Actions, which deploys over SSH.
+- **Its cloud firewall** allows 22, 80 and 443: port 22 also for GitHub Actions, which deploys over SSH. Behind [Cloudflare Tunnel](docs/reference.md#cloudflare-mode), 22 alone.
 - **A domain** whose DNS you can edit.
 - **Each application** in a GitHub repository, with a `Dockerfile`. The APIs from [nestjs-api](https://github.com/jaylordibe/nestjs-api) and [laravel-api](https://github.com/jaylordibe/laravel-api) have one. For a frontend, see [Packaging the application](docs/deploying.md#1-package-the-application).
 
@@ -68,9 +69,10 @@ network. Only the edge (Caddy) is reachable from the internet.
 curl -fsSL https://raw.githubusercontent.com/jaylordibe/katap/main/install.sh | sudo bash
 ```
 
-It installs Docker, the firewall, swap, a `deploy` user, nightly backups, the
-shared Caddy edge and the `katap` command. It asks nothing. It ends with
-`provision: done. Next:`.
+It installs a signed release of Katap, then Docker, the firewall, swap, a
+`deploy` user, nightly backups, the shared Caddy edge and the `katap` command. It
+turns off SSH password login once your key login works ([Server access](docs/server-access.md)).
+It asks nothing. It ends with `provision: done. Next:`.
 
 ### 2. Describe your projects
 
@@ -85,15 +87,15 @@ sudo nano /srv/katap.json
   "host": "203.0.113.10",
   "projects": {
     "shop": {
-      "api": { "type": "nestjs-api", "repo": "your-org/shop-api", "domains": ["api.example.com"] },
-      "web": { "type": "node-ssr",   "repo": "your-org/shop-web", "domains": ["example.com", "www.example.com"] }
+      "api": { "type": "nestjs-api-starter", "repo": "your-org/shop-api", "domains": ["api.example.com"] },
+      "web": { "type": "node-ssr", "repo": "your-org/shop-web", "domains": ["example.com"], "redirect": ["www.example.com"] }
     }
   }
 }
 ```
 
 - `host`: the server's public IPv4 address.
-- `type`: `nestjs-api`, `laravel-api`, `spa` (Angular, React, Vue) or `node-ssr` (Next.js).
+- `type`: `spa` (Angular, React, Vue), `node-ssr` (Next.js), `nestjs-api-starter` or `laravel-api-starter` (APIs made from those starters): see [Presets](docs/presets.md). Any other image is a `service`, described in the same file ([A service of your own](docs/projects-file.md#a-service-of-your-own)).
 - `repo`: the GitHub repository whose image this component runs.
 
 Then:
@@ -116,16 +118,16 @@ katap env shop api
 
 Passwords and keys are already generated. Fill in what only you know, such as
 mail or storage settings. A deploy is refused while a required value is empty,
-and says which. What each template needs is in
-[Application settings](docs/projects-file.md#application-settings).
+and says which. What each preset needs is in [Presets](docs/presets.md).
 
 ### 4. Point DNS at the server
 
-*At your DNS provider:* add the A records `katap apply` printed, one per domain,
+*At your DNS provider:* add the A records `katap apply` printed, one per name,
 all pointing at the server's IPv4 address. No AAAA records.
 
-Using Cloudflare's proxy (orange cloud)? Also run `katap edge cloudflare` on the
-server: see [Cloudflare mode](docs/reference.md#cloudflare-mode).
+Serving through Cloudflare? Use Cloudflare Tunnel instead of A records:
+`katap edge cloudflare` on the server, then a Public Hostname per name in the
+tunnel. See [Cloudflare mode](docs/reference.md#cloudflare-mode).
 
 ### 5. Make the deploy keys
 
@@ -152,7 +154,7 @@ component's are named `KATAP_STAGING_…`.
 ### 6. Add the workflow and push
 
 *In each repository:*
-- **Made from [laravel-api](https://github.com/jaylordibe/laravel-api) or [nestjs-api](https://github.com/jaylordibe/nestjs-api)?** It already builds in `publish-image.yml`. Paste the two deploy jobs from [`examples/github-workflow.yml`](examples/github-workflow.yml) at its end, as they are (a nestjs-api uncomments their `migrate-image` line), and set the repository variable `PUBLISH_ENABLED` to `true`. A copy made before the starter's `publish` job had `outputs:` takes those lines from the starter too.
+- **Made from [laravel-api](https://github.com/jaylordibe/laravel-api) or [nestjs-api](https://github.com/jaylordibe/nestjs-api)?** It already builds in `publish-image.yml`: add the deploy jobs as [The starters' workflow](docs/presets.md#the-starters-workflow) says.
 - **Any other repository:** copy [`examples/github-workflow.yml`](examples/github-workflow.yml) to `.github/workflows/`, unchanged. It's GitHub's standard build-and-push, plus the Katap deploy jobs.
 
 More detail, and a repository that already builds its image another way: [The workflow](docs/deploying.md#2-the-workflow).
@@ -160,7 +162,7 @@ More detail, and a repository that already builds its image another way: [The wo
 Push to `main`. The workflow builds, scans and pushes the image, and Katap
 deploys it:
 - if a required setting is still empty, the deploy is refused and names it;
-- if the new release fails its health check, the previous one comes back automatically.
+- if the new release fails its health or smoke check, it never takes over: the previous one keeps serving.
 
 **First deploy:** deploy the API before the frontend, then create its first
 accounts. A failed deploy prints the command that shows why. See
@@ -202,12 +204,13 @@ A **deploy:**
 2. pulls the image, unless it's already on the server;
 3. dumps the database;
 4. runs the migrations;
-5. recreates the services and waits for their health checks;
-6. checks the app answers.
+5. starts the new release beside the one serving, and waits for its health check;
+6. checks the new release answers;
+7. switches traffic to it, then stops the old one.
 
-If the new release never becomes healthy, the previous images come back
-automatically. Migrations are not undone, so keep them backward compatible:
-[What a deploy does](docs/operations.md#what-a-deploy-does).
+A new release that fails its checks never takes over, so the previous one keeps
+serving with no downtime. Migrations are not undone, so keep them backward
+compatible: [What a deploy does](docs/operations.md#what-a-deploy-does).
 
 ## The SSH keys involved
 
@@ -222,10 +225,12 @@ and check the host key: [Server access and identity](docs/server-access.md).
 
 ## Security in short
 
-- **Only the edge is reachable.** Databases and Redis never leave their project's network.
+- **Only the edge is reachable.** Each project has its own network, which no other project can reach; databases and Redis are on none but their own project's.
+- **Containers are boxed in.** Every service drops its Linux capabilities, has memory, CPU and process limits, and cannot reach the cloud's metadata service unless it asks.
 - **Secrets are generated on the server,** once, mode 0600. They're never in git, nor in `katap.json`.
 - **A deploy key deploys one component.** It can't open a shell or touch another project.
 - **No GitHub credential is stored on the server.** A deploy pulls a private image with its own GitHub Actions token, which expires with the job.
+- **Releases are signed.** The installer installs only a release tag signed by a key the server trusts.
 - **Katap automates nothing destructive:** it never drops volumes or regenerates keys. Your application's own forward migrations do run on every deploy.
 
 The full model, and what it doesn't protect against: [Security model](docs/security.md).
@@ -235,12 +240,14 @@ The full model, and what it doesn't protect against: [Security model](docs/secur
 | Topic | |
 |---|---|
 | [Deploying from GitHub Actions](docs/deploying.md) | Packaging, the workflow, deploy keys, staging, first deploy |
-| [The projects file](docs/projects-file.md) | `katap.json`, `katap apply`, settings, removing a mistake |
+| [The projects file](docs/projects-file.md) | `katap.json`, `katap apply`, site extras, a service of your own, settings |
+| [Presets](docs/presets.md) | `spa`, `node-ssr`, `nestjs-api-starter`, `laravel-api-starter`: images, services, settings |
 | [Day to day](docs/operations.md) | Rollback, backups, restore, logs, sizing, upgrading PostgreSQL |
-| [Reference](docs/reference.md) | Commands, layout, templates, DNS, TLS and Cloudflare mode |
+| [Reference](docs/reference.md) | Commands, layout, the contract, limits, networks, DNS, TLS, Cloudflare mode, trusted proxies, headers |
 | [Server access and identity](docs/server-access.md) | Administrator SSH, host-key verification, sudo |
 | [Security model](docs/security.md) | What each control protects, and the known limits |
-| [Updating Katap](docs/updating.md) | Upgrading the server, moving the deploy step's pin, v1 to v2 |
+| [Updating Katap](docs/updating.md) | Upgrading the server, moving the deploy step's pin, v2 to v3 |
+| [Releasing Katap](docs/releasing.md) | Signing release tags, rotating the signing key |
 | [Troubleshooting](docs/troubleshooting.md) | Each refusal, its cause, what to check |
 | [Running on Google Cloud](docs/gcp.md) | Firewall rules, SSH with OS Login, IAP |
 

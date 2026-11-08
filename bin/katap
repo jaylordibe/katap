@@ -7,7 +7,8 @@
 # says which projects and components this host runs; `katap apply` creates them. A
 # project is a directory under $KATAP_PROJECTS (default /srv/projects) holding one
 # compose file per component (copied from templates/ by `katap add`), a
-# <component>.conf of deploy settings, and site.caddy. Secrets live under
+# <component>.conf of deploy settings, and <component>.caddy (its site's extras;
+# the site itself is generated from katap.json). Secrets live under
 # /srv/secrets, never in a repository.
 #
 #   katap apply [--yes]                                  create what /srv/katap.json declares
@@ -19,10 +20,11 @@
 #   katap add <project> <type> <component> [domain...]   define one component by hand
 #   katap secrets <project> <component>                  generate its secrets ONCE
 #   katap edge up|reload                                 start the shared edge / reload its config
-#   katap edge cloudflare [<origin.pem> <origin.key>]    serve behind Cloudflare's proxy
+#   katap edge cloudflare [<token file>]                 serve through Cloudflare Tunnel
 #   katap edge acme                                      back to Let's Encrypt
 #   katap deploy <project> <component> <image@sha256:…> [migrate=<image@sha256:…>]
 #   katap rollback <project> <component> [<image@sha256:…> [migrate=<image@sha256:…>]]
+#   katap redeploy <project> <component>                 restart it on its release (a changed setting)
 #   katap run <project> <service> [args...]              one-off command in a one-shot service
 #   katap cron --all | <project>                         per-minute jobs (systemd timer)
 #   katap backup --all | <project>                       database dumps (systemd timer)
@@ -34,7 +36,7 @@
 #
 # Host layout (KATAP_SRV, default /srv):
 #   katap.json                                             the projects apply creates
-#   projects/<project>/<component>.yml, .conf, site.caddy  what runs (KATAP_PROJECTS)
+#   projects/<project>/<component>.yml, .conf, .caddy      what runs (KATAP_PROJECTS)
 #   edge/edge.env                                          this host's edge settings
 #   secrets/<project>/<component>.env, .db.env, -db-tls/   0700 dir, 0600 files
 #   state/<project>/images.env                             the digests now serving
@@ -182,7 +184,10 @@ log() { echo "katap: $*" >&2; }
 
 # --- Names and files ------------------------------------------------------------
 
-valid_project() { [[ "$1" =~ $PROJECT_RE ]] || die "invalid project name '$1' (expected ${PROJECT_RE})."; }
+valid_project() {
+    [[ "$1" =~ $PROJECT_RE ]] || die "invalid project name '$1' (expected ${PROJECT_RE})."
+    [[ "$1" != katap-* ]] || die "invalid project name '$1': names starting katap- are Katap's own (its edge is the compose project katap-edge)."
+}
 valid_component() { [[ "$1" =~ $COMPONENT_RE ]] || die "invalid component name '$1' (expected ${COMPONENT_RE})."; }
 
 project_dir() { printf '%s/%s' "$KATAP_PROJECTS" "$1"; }
@@ -217,7 +222,7 @@ conf_get() { file_get "$(conf_file "$1" "$2")" "$3"; }
 # Edge settings: edge/edge.env holds the defaults; this host's
 # $KATAP_SRV/edge/edge.env overrides them key by key, so a host never edits the
 # tool's checkout. edge_get and edge_compose read the same list in the same order:
-# CADDY_IP and the TLS mode are baked into secrets, so the two must never disagree.
+# the TLS mode is written into secrets, so the two must never disagree.
 edge_env_files() {
     printf '%s\n' "$KATAP_ROOT/edge/edge.env"
     [ ! -f "$KATAP_SRV/edge/edge.env" ] || printf '%s\n' "$KATAP_SRV/edge/edge.env"
@@ -254,7 +259,8 @@ compose_with() {
     local project="$1" env_file="$2"
     shift 2
     local files=() f
-    for f in "$(project_dir "$project")"/*.yml; do
+    # A service's generated file first, so its own compose file is merged over it.
+    for f in "$(state_dir "$project")"/generated/*.yml "$(project_dir "$project")"/*.yml; do
         files+=(-f "$f")
     done
     [ "${#files[@]}" -gt 0 ] || die "project '$project' has no components."
@@ -283,6 +289,444 @@ compose() {
     shift
     ensure_state "$project"
     compose_with "$project" "$(images_file "$project")" "$@"
+}
+
+# --- Project networks -------------------------------------------------------------
+#
+# Every project has a network of its own, katap-p-<project>, which Katap creates
+# and Caddy joins at a fixed address. A component's served container joins it only
+# once it has passed its health and smoke checks (rollout), under the alias
+# <project>-<component>: the name Caddy proxies to, and the name a server-side
+# caller in the same project uses. Nothing of one project can resolve or reach
+# another's: the networks are separate, and a compose file declares none of them
+# (check_project). Data services never join it.
+#
+# Each network's /24 comes from EDGE_POOL and is recorded once in
+# $KATAP_SRV/state/networks.json, never moved:
+#   .1  the gateway      .2  Caddy      .10-.127  fixed addresses (two per server
+#   caller: the addresses its old and new release call from, which the project's
+#   APIs trust)      .128/25  the addresses Docker hands out itself
+# The file is written under the edge lock, the one lock every project shares.
+
+project_network() { printf 'katap-p-%s' "$1"; }
+networks_file() { printf '%s/state/networks.json' "$KATAP_SRV"; }
+
+ip_to_int() {
+    local a b c d
+    IFS=. read -r a b c d <<<"$1"
+    echo $(( (a << 24) | (b << 16) | (c << 8) | d ))
+}
+int_to_ip() { printf '%d.%d.%d.%d' $(( ($1 >> 24) & 255 )) $(( ($1 >> 16) & 255 )) $(( ($1 >> 8) & 255 )) $(( $1 & 255 )); }
+
+# The first and last address of a CIDR, as integers.
+cidr_range() {
+    local base="${1%/*}" bits="${1#*/}" start size
+    size=$(( 1 << (32 - bits) ))
+    start=$(( $(ip_to_int "$base") & ~(size - 1) & 0xFFFFFFFF ))
+    echo "$start $(( start + size - 1 ))"
+}
+
+# Whether two CIDRs share any address.
+cidrs_overlap() {
+    local a b
+    read -r -a a <<<"$(cidr_range "$1")"
+    read -r -a b <<<"$(cidr_range "$2")"
+    [ "${a[0]}" -le "${b[1]}" ] && [ "${b[0]}" -le "${a[1]}" ]
+}
+
+CIDR_RE='^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/([0-9]|[12][0-9]|3[0-2])$'
+
+# One value of a project's entry in the registry (subnet), or of a component's
+# fixed addresses (slots: "<first> <second>"); nothing when there is none.
+network_get() {
+    local file
+    file="$(networks_file)"
+    [ -f "$file" ] || return 0
+    case "$2" in
+        subnet) jq -r --arg p "$1" '.projects[$p].subnet // empty' "$file" ;;
+        slots) jq -r --arg p "$1" --arg c "$3" '(.projects[$p].slots[$c] // []) | join(" ")' "$file" ;;
+    esac
+}
+
+# Caddy's address on a project's network, and the range Docker hands out from.
+caddy_addr_on() { local s; s="$(network_get "$1" subnet)"; [ -z "$s" ] || int_to_ip $(( $(ip_to_int "${s%/*}") + 2 )); }
+
+# The subnets of every network on this host, one per line. A failure to list them
+# is a refusal: an empty answer must mean there are none.
+host_subnets() {
+    local ids
+    ids="$("$KATAP_DOCKER" network ls -q)" || die "could not list this host's networks; nothing was changed."
+    # shellcheck disable=SC2086 # a list of network ids
+    [ -z "$ids" ] || "$KATAP_DOCKER" network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' $ids \
+        | tr ' ' '\n' | grep -E "$CIDR_RE" || true
+}
+
+# Writes the registry from stdin, atomically, keeping it the deploy user's.
+write_networks_file() {
+    local file tmp
+    file="$(networks_file)"
+    mkdir -p "$(dirname "$file")"
+    tmp="$(mktemp "$file.XXXXXX")"
+    CLEANUP+=("$tmp")
+    cat > "$tmp"
+    chmod 0644 "$tmp"
+    mv "$tmp" "$file"
+}
+
+# Gives <project> its /24, and each of <server callers> its two fixed addresses,
+# when it has none yet. Never moves what is recorded. Run under the edge lock (fd 8).
+allocate_project_network() {
+    local project="$1" component
+    shift
+    local file registry subnet
+    file="$(networks_file)"
+    registry='{"projects":{}}'
+    [ ! -f "$file" ] || registry="$(jq -e '.projects | objects' "$file" >/dev/null && cat "$file")" \
+        || die "$file is not a network registry Katap can read; fix it, never delete it (it records every project's addresses)."
+
+    subnet="$(jq -r --arg p "$project" '.projects[$p].subnet // empty' <<<"$registry")"
+    if [ -z "$subnet" ]; then
+        local pool edge_subnet first last n candidate used taken
+        pool="$(edge_get EDGE_POOL)"
+        edge_subnet="$(edge_get EDGE_SUBNET)"
+        [[ "$pool" =~ $CIDR_RE ]] && [ "${pool#*/}" -le 24 ] || die "EDGE_POOL ($pool) must be an IPv4 network of /24 or larger (edge.env)."
+        read -r first last <<<"$(cidr_range "$pool")"
+        used="$(jq -r '.projects[].subnet' <<<"$registry"; host_subnets)"
+        for (( n = first; n <= last; n += 256 )); do
+            candidate="$(int_to_ip "$n")/24"
+            taken=false
+            if [[ "$edge_subnet" =~ $CIDR_RE ]] && cidrs_overlap "$candidate" "$edge_subnet"; then taken=true; fi
+            while [ "$taken" = false ] && IFS= read -r subnet; do
+                [ -z "$subnet" ] || ! cidrs_overlap "$candidate" "$subnet" || taken=true
+            done <<<"$used"
+            [ "$taken" = false ] && { subnet="$candidate"; break; }
+            subnet=''
+        done
+        [ -n "$subnet" ] || die "no free /24 is left in EDGE_POOL ($pool) for project '$project': every one is taken by a project or another network on this host. Give EDGE_POOL a larger range in $KATAP_SRV/edge/edge.env (docs/reference.md)."
+        registry="$(jq --arg p "$project" --arg s "$subnet" '.projects[$p] = {subnet: $s, slots: {}}' <<<"$registry")"
+    fi
+
+    local base k first_addr
+    base="$(ip_to_int "${subnet%/*}")"
+    for component in "$@"; do
+        [ -z "$(jq -r --arg p "$project" --arg c "$component" '.projects[$p].slots[$c] // empty' <<<"$registry")" ] || continue
+        for (( k = 0; ; k++ )); do
+            first_addr="$(int_to_ip $(( base + 10 + 2 * k )))"
+            [ $(( 11 + 2 * k )) -le 127 ] || die "project '$project' has no fixed addresses left for '$component': at most 59 server-side callers fit its network."
+            jq -e --arg p "$project" --arg a "$first_addr" '[.projects[$p].slots[][]] | index($a)' <<<"$registry" >/dev/null || break
+        done
+        registry="$(jq --arg p "$project" --arg c "$component" --arg a "$first_addr" --arg b "$(int_to_ip $(( base + 11 + 2 * k )))" \
+            '.projects[$p].slots[$c] = [$a, $b]' <<<"$registry")"
+    done
+    [ -f "$file" ] && [ "$(jq -S . "$file")" = "$(jq -S . <<<"$registry")" ] || jq . <<<"$registry" | write_networks_file
+}
+
+# allocate_project_network for <project> and its server-side callers now, under
+# the edge lock. Idempotent: what is recorded is never moved.
+ensure_network_allocated() {
+    local project="$1" callers=() c
+    for c in $(components_of "$project"); do
+        ! server_caller "$project" "$c" || callers+=("$c")
+    done
+    mkdir -p "$KATAP_SRV/state"
+    exec 8>"$KATAP_SRV/state/.edge.lock"
+    flock -w 120 8 || die "another edge operation is still running; nothing was changed. Try again."
+    allocate_project_network "$project" "${callers[@]}"
+    exec 8>&-
+}
+
+# Creates <project>'s network when it does not exist; refuses one that exists with
+# another subnet (never recreated: running containers are attached to it).
+ensure_project_network() {
+    local project="$1" net subnet base have
+    net="$(project_network "$project")"
+    subnet="$(network_get "$project" subnet)"
+    [ -n "$subnet" ] || die "project '$project' has no network allocated; run 'katap apply'."
+    if have="$("$KATAP_DOCKER" network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$net" 2>/dev/null)"; then
+        [ "$have" = "$subnet" ] || die "network $net exists with subnet '${have:-none}', not $subnet as $(networks_file) records; remove it by hand once nothing is attached (docker network rm $net), then run 'katap apply' again."
+        return 0
+    fi
+    base="$(ip_to_int "${subnet%/*}")"
+    "$KATAP_DOCKER" network create --driver bridge --subnet "$subnet" --gateway "$(int_to_ip $(( base + 1 )))" \
+        --ip-range "$(int_to_ip $(( base + 128 )))/25" --label "katap.project=$project" "$net" >/dev/null \
+        || die "could not create network $net; nothing else was changed."
+}
+
+# Removes <project>'s network (the edge detached first) and frees its /24 in the
+# registry. Only for a project that never ran: nothing else is attached. A network
+# Docker will not remove keeps its /24 recorded, so it is never handed out twice.
+remove_project_network() {
+    local project="$1" net caddy file
+    net="$(project_network "$project")"
+    file="$(networks_file)"
+    [ -f "$file" ] && [ -n "$(network_get "$project" subnet)" ] || return 0
+    mkdir -p "$KATAP_SRV/state"
+    exec 8>"$KATAP_SRV/state/.edge.lock"
+    flock -w 120 8 || die "another edge operation is still running; $net was left in place. Run remove again."
+    if "$KATAP_DOCKER" network inspect "$net" >/dev/null 2>&1; then
+        caddy="$(edge_compose ps -q caddy 2>/dev/null || true)"
+        [ -z "$caddy" ] || "$KATAP_DOCKER" network disconnect "$net" "$caddy" >/dev/null 2>&1 || true
+        if ! "$KATAP_DOCKER" network rm "$net" >/dev/null 2>&1; then
+            exec 8>&-
+            log "could not remove network $net (something is still attached); its /24 stays recorded in $file."
+            return 0
+        fi
+    fi
+    jq --arg p "$project" 'del(.projects[$p])' "$file" | write_networks_file
+    exec 8>&-
+}
+
+# Whether container <id> is attached to network <net>.
+attached_to() {
+    local nets
+    nets="$("$KATAP_DOCKER" inspect -f '{{json .NetworkSettings.Networks}}' "$1" 2>/dev/null)" || return 1
+    jq -e --arg n "$2" 'has($n)' <<<"${nets:-{\}}" >/dev/null 2>&1
+}
+
+# Attaches the running edge to every project network at Caddy's fixed address on
+# it. After every start of the edge: a recreated container has none of them.
+edge_attach_all() {
+    local caddy project
+    caddy="$(edge_compose ps -q caddy 2>/dev/null)" || return 0
+    [ -n "$caddy" ] || return 0
+    [ -f "$(networks_file)" ] || return 0
+    for project in $(jq -r '.projects | keys[]' "$(networks_file)"); do
+        "$KATAP_DOCKER" network inspect "$(project_network "$project")" >/dev/null 2>&1 || continue
+        attached_to "$caddy" "$(project_network "$project")" && continue
+        "$KATAP_DOCKER" network connect --ip "$(caddy_addr_on "$project")" "$(project_network "$project")" "$caddy" \
+            || die "could not attach the edge to $(project_network "$project"); its sites answer 502 until 'katap edge up' succeeds."
+    done
+}
+
+# --- The service type -------------------------------------------------------------
+#
+# A `service` is any HTTP image, described in katap.json alone (port, health, an
+# optional smoke check and migration command, PostgreSQL and Redis add-ons): no
+# template to write, nothing in the tool's checkout to change. apply writes its
+# .conf from katap.json and generates its compose file into
+# $KATAP_SRV/state/<project>/generated/<component>.yml; the operator's own
+# /srv/projects/<project>/<component>.yml is merged over it.
+
+# The secrets spec of <project>/<component>: its type's template, or for a service
+# one made from its .conf, in a file removed on exit.
+spec_of() {
+    local project="$1" component="$2" type file
+    type="$(conf_get "$project" "$component" type)"
+    if [ "$type" != service ]; then
+        printf '%s' "$KATAP_ROOT/templates/$type.env.spec"
+        return
+    fi
+    file="$(mktemp)"
+    CLEANUP+=("$file")
+    {
+        echo '# Generated from katap.json for a service (docs/projects-file.md, "A service of your own").'
+        if [ -n "$(conf_get "$project" "$component" db_name)" ]; then
+            echo '[db]'
+            echo 'POSTGRES_PASSWORD=hex:32'
+            echo "APP_DB_NAME=literal:$(conf_get "$project" "$component" db_name)"
+            echo "APP_DB_USER=literal:$(conf_get "$project" "$component" db_user)"
+            echo 'APP_DB_PASSWORD=hex:32'
+        fi
+        if [ -n "$(conf_get "$project" "$component" redis)" ]; then
+            echo '[redis]'
+            echo 'REDIS_PASSWORD=hex:32'
+            echo 'REDISCLI_AUTH=same:REDIS_PASSWORD'
+        fi
+        echo '[app]'
+        [ -z "$(conf_get "$project" "$component" db_name)" ] \
+            || echo 'DATABASE_URL=literal:postgresql://{secret:APP_DB_USER}:{secret:APP_DB_PASSWORD}@__C__-db:5432/{secret:APP_DB_NAME}'
+        [ -z "$(conf_get "$project" "$component" redis)" ] \
+            || echo 'REDIS_URL=literal:redis://default:{secret:REDIS_PASSWORD}@__C__-redis:6379'
+        local key
+        key="$(conf_get "$project" "$component" trusted_proxies_env)"
+        [ -z "$key" ] || echo "$key=literal:{trusted_proxies}"
+        key="$(conf_get "$project" "$component" cloudflare_env)"
+        [ -z "$key" ] || echo "$key=literal:{cloudflare}"
+    } > "$file"
+    printf '%s' "$file"
+}
+
+POSTGRES_IMAGE='postgres:18.6@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336'
+# The Alpine image: its entrypoint drops privileges with the capabilities granted
+# below, where the Debian one's needs SETPCAP too.
+REDIS_IMAGE='redis:8.6.7-alpine@sha256:ac2da09bc822f325a9f68f533120b86fa39c1b8db46b3aa7c1bbea7fdfd4fcba'
+
+# Writes a service's compose file from its .conf: the service itself, its migration
+# one-shot, and its PostgreSQL and Redis, each with the hardening every template
+# has (docs/reference.md, "Container limits"). JSON, which compose reads as YAML.
+render_service_compose() {
+    local project="$1" component="$2" dir file tmp health migrate
+    dir="$(state_dir "$project")/generated"
+    file="$dir/$component.yml"
+    mkdir -p "$dir"
+    health="$(conf_get "$project" "$component" health | base64 -d 2>/dev/null)" || health=''
+    migrate="$(conf_get "$project" "$component" migrate | base64 -d 2>/dev/null)" || migrate=''
+    tmp="$(mktemp "$dir/.$component.XXXXXX")"
+    CLEANUP+=("$tmp")
+    jq -n --arg c "$component" --arg cu "$(upper "$component")" --arg port "$(conf_get "$project" "$component" port)" \
+        --argjson health "${health:-null}" --argjson migrate "${migrate:-null}" \
+        --arg db "$(conf_get "$project" "$component" db_name)" --arg redis "$(conf_get "$project" "$component" redis)" \
+        --arg pg_image "$POSTGRES_IMAGE" --arg redis_image "$REDIS_IMAGE" '
+        def hardened($mem; $caps): {
+            cap_drop: ["ALL"], security_opt: ["no-new-privileges:true"], pids_limit: 256,
+            mem_limit: $mem, memswap_limit: $mem, cpus: 1.0,
+            logging: {driver: "json-file", options: {"max-size": "10m", "max-file": "3"}}
+        } + (if ($caps | length) > 0 then {cap_add: $caps} else {} end);
+        ("${IMAGE_" + $cu + ":-registry.invalid/katap/unreleased@sha256:" + ("0" * 64) + "}") as $image |
+        ([ (if $db != "" then {key: ($c + "-db"), value: {condition: "service_healthy"}} else empty end),
+           (if $redis != "" then {key: ($c + "-redis"), value: {condition: "service_healthy"}} else empty end) ] | from_entries) as $deps |
+        {services: (
+            {($c): ({
+                image: $image,
+                env_file: ["${KATAP_SECRETS}/" + $c + ".env"],
+                restart: "unless-stopped",
+                stop_grace_period: "30s",
+                healthcheck: {
+                    test: (if $health.path then ["CMD", "wget", "-q", "-O", "/dev/null", ("http://127.0.0.1:" + $port + $health.path | gsub("\\$"; "$$"))] else ["CMD"] + ($health.command | map(gsub("\\$"; "$$"))) end),
+                    interval: "30s", timeout: "5s", retries: 3, start_period: "60s", start_interval: "2s"
+                }
+            } + hardened("512m"; []) + (if ($deps | length) > 0 then {depends_on: $deps} else {} end))}
+            + (if $migrate then {($c + "-migrate"): ({
+                image: $image,
+                env_file: ["${KATAP_SECRETS}/" + $c + ".env"],
+                profiles: ["predeploy"], restart: "no", init: true,
+                # Run as written: compose would otherwise expand a $VARIABLE itself.
+                command: ($migrate | map(gsub("\\$"; "$$")))
+            } + hardened("512m"; []) + (if ($deps | length) > 0 then {depends_on: $deps} else {} end))} else {} end)
+            + (if $db != "" then {($c + "-db"): ({
+                image: $pg_image,
+                restart: "unless-stopped", shm_size: "256mb", stop_grace_period: "60s",
+                env_file: ["${KATAP_SECRETS}/" + $c + ".db.env"],
+                entrypoint: ["/bin/sh", "/katap/postgres-entrypoint.sh"],
+                volumes: [
+                    ($c + "-db:/var/lib/postgresql"),
+                    "${KATAP_ROOT}/lib/postgres-entrypoint.sh:/katap/postgres-entrypoint.sh:ro",
+                    "${KATAP_ROOT}/lib/postgres-init.sh:/docker-entrypoint-initdb.d/10-katap-app-role.sh:ro",
+                    "${KATAP_ROOT}/lib/app-database.sql:/katap/app-database.sql:ro"
+                ],
+                healthcheck: {test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d \"$${APP_DB_NAME:-app}\""], interval: "5s", timeout: "5s", retries: 20, start_period: "30s"}
+            } + hardened("512m"; ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"]))} else {} end)
+            + (if $redis != "" then {($c + "-redis"): ({
+                image: $redis_image,
+                restart: "unless-stopped",
+                env_file: ["${KATAP_SECRETS}/" + $c + ".redis.env"],
+                command: ["sh", "-c", "find /data ! -user redis -exec chown redis {} + ; exec docker-entrypoint.sh redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes"],
+                volumes: [($c + "-redis:/data")],
+                healthcheck: {test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"], interval: "5s", timeout: "5s", retries: 20}
+            } + hardened("256m"; ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"]))} else {} end)
+        )} + (
+            [ (if $db != "" then {key: ($c + "-db"), value: {}} else empty end),
+              (if $redis != "" then {key: ($c + "-redis"), value: {}} else empty end) ] as $vols
+            | if ($vols | length) > 0 then {volumes: ($vols | from_entries)} else {} end
+        )' > "$tmp" || die "could not generate the compose file of '$project/$component'."
+    chmod 0644 "$tmp"
+    mv "$tmp" "$file"
+}
+
+# --- Sites -------------------------------------------------------------------------
+#
+# The edge's site blocks are generated from each component's .conf (domains= and
+# redirect=, which apply keeps equal to katap.json), into
+# $KATAP_SRV/state/edge/sites/<project>.caddy: one place says which names a
+# component serves. Inside each block the operator's extras,
+# /srv/projects/<project>/<component>.caddy, are imported as they are.
+
+sites_dir() { printf '%s/state/edge/sites' "$KATAP_SRV"; }
+include_file() { printf '%s/%s.caddy' "$(project_dir "$1")" "$2"; }
+
+# A component's extras as its type seeds them.
+include_seed() {
+    local seed="$KATAP_ROOT/templates/$1.caddy"
+    if [ -f "$seed" ]; then
+        sed -e "s/__C__/$2/g" "$seed"
+    else
+        printf '# Extras for component %s'"'"'s site (docs/projects-file.md, "Site extras").\n' "$2"
+    fi
+}
+
+# What is wrong with an extras file, one line each: it sits inside a block Katap
+# generates, so it may say only what decorates a site (headers, matchers,
+# basic_auth, redirects, rewrites, fixed responses) and nothing that proxies,
+# serves or writes files, imports, sets TLS, or closes the block it sits in. An
+# allowlist of the directives at its top level, and no placeholder that reads the
+# environment or a file anywhere: a denylist of names is beaten by a quoted name or
+# a {$VARIABLE} standing for one.
+include_problems() {
+    local file="$1"
+    [ -f "$file" ] || return 0
+    awk '
+        BEGIN { split("header request_header basic_auth redir rewrite uri respond abort error encode request_body", list, " "); for (i in list) allowed[list[i]] = 1 }
+        { line = $0; sub(/^[[:space:]]*#.*/, "", line) }
+        line ~ /\{\$|\{env\.|\{file\.|\{\$\{/ { print "line " NR ": a placeholder that reads the environment or a file"; next }
+        line ~ /<</ { print "line " NR ": a heredoc"; next }
+        { q = line; gsub(/\\"/, "", q); nq = gsub(/"/, "", q); nb = gsub(/`/, "", q); if (nq % 2 || nb % 2) { print "line " NR ": a quote that does not close on its line"; next } }
+        {
+            if (depth == 0 && line ~ /[^[:space:]]/) {
+                word = line; sub(/^[[:space:]]+/, "", word); sub(/[[:space:]{].*/, "", word)
+                if (word !~ /^@[A-Za-z0-9_-]+$/ && !(word in allowed) && word != "}") print "line " NR ": " word " (extras may use only " "header, request_header, basic_auth, redir, rewrite, uri, respond, abort, error, encode, request_body and matchers)"
+            }
+            gsub(/"([^"\\]|\\.)*"/, "", line); gsub(/`[^`]*`/, "", line)
+            n = split(line, chars, "")
+            for (i = 1; i <= n; i++) {
+                if (chars[i] == "{") depth++
+                else if (chars[i] == "}") { depth--; if (depth < 0) { print "line " NR ": a } that closes the site block"; exit } }
+            }
+        }
+        END { if (depth > 0) print "an unclosed {" }
+    ' "$file"
+}
+
+# Writes every project's site file from its components, and removes the files of
+# projects that are gone. In Cloudflare mode the sites are served over HTTP to the
+# tunnel's connector alone; otherwise over HTTPS. Dies on an extras file that breaks
+# the rules, before anything is written.
+render_sites() {
+    local project component problems='' scheme='' dir
+    for project in $(all_projects); do
+        for component in $(components_of "$project"); do
+            local p
+            p="$(include_problems "$(include_file "$project" "$component")")"
+            local at
+            at="$(include_file "$project" "$component"): "
+            [ -z "$p" ] || problems+="$at${p//$'\n'/$'\n'$at}"$'\n'
+        done
+    done
+    [ -z "$problems" ] || die "these site extras break the rules (docs/projects-file.md, \"Site extras\"); nothing was published:"$'\n'"$problems"
+    [ "$(edge_get TLS_MODE)" != cloudflare ] || scheme='http://'
+    dir="$(sites_dir)"
+    mkdir -p "$dir"
+    local out tmp domains redirect port d list first
+    for project in $(all_projects); do
+        out=''
+        for component in $(components_of "$project"); do
+            domains="$(conf_get "$project" "$component" domains)"
+            [ -n "$domains" ] || continue
+            [ -f "$(include_file "$project" "$component")" ] || include_seed "$(conf_get "$project" "$component" type)" "$component" > "$(include_file "$project" "$component")"
+            redirect="$(conf_get "$project" "$component" redirect)"
+            port="$(conf_get "$project" "$component" port)"
+            read -ra list <<<"$domains"
+            first="${list[0]}"
+            out+="# $project/$component, generated by katap from katap.json; its extras are in $(include_file "$project" "$component")"$'\n'
+            out+="$(for d in "${list[@]}"; do printf '%s%s, ' "$scheme" "$d"; done | sed 's/, $//') {"$'\n'
+            out+=$'\timport katap_site\n'
+            out+=$'\timport '"/etc/caddy/projects/$project/$component.caddy"$'\n'
+            out+=$'\timport katap_proxy '"$project-$component:$port"$'\n}\n'
+            if [ -n "$redirect" ]; then
+                read -ra list <<<"$redirect"
+                out+="$(for d in "${list[@]}"; do printf '%s%s, ' "$scheme" "$d"; done | sed 's/, $//') {"$'\n'
+                out+=$'\timport katap_site\n'
+                out+=$'\tredir https://'"$first"$'{uri} 308\n}\n'
+            fi
+        done
+        tmp="$(mktemp "$dir/.$project.XXXXXX")"
+        CLEANUP+=("$tmp")
+        printf '%s' "$out" > "$tmp"
+        chmod 0644 "$tmp"
+        mv "$tmp" "$dir/$project.caddy"
+    done
+    for d in "$dir"/*.caddy; do
+        [ -d "$(project_dir "$(basename "$d" .caddy)")" ] || rm -f "$d"
+    done
 }
 
 # --- add ------------------------------------------------------------------------
@@ -315,23 +759,10 @@ cmd_add() {
 
     # Names are validated above to [a-z0-9-], so they are safe sed replacements.
     # The .conf is written last: it is what marks the component as created, so an
-    # interrupted add leaves a component that is visibly half-made, never one
-    # that looks complete without its site block.
+    # interrupted add leaves a component that is visibly half-made.
     sed -e "s/__C__/$component/g" -e "s/__CU__/$cu/g" "$KATAP_ROOT/templates/$type.yml" > "$dir/$component.yml"
-
-    if [ "$#" -gt 0 ] && [ -f "$KATAP_ROOT/templates/$type.site" ]; then
-        local port domains
-        port="$(file_get "$KATAP_ROOT/templates/$type.conf" port)"
-        domains="$(printf '%s, ' "$@")"
-        domains="${domains%, }"
-        local separator=''
-        [ ! -s "$dir/site.caddy" ] || separator=$'\n'
-        {
-            printf '%s' "$separator"
-            sed -e "s/__C__/$component/g" -e "s/__DOMAINS__/$domains/" \
-                -e "s/__UPSTREAM__/$project-$component:$port/" "$KATAP_ROOT/templates/$type.site"
-        } >> "$dir/site.caddy"
-    fi
+    # The site extras: the operator's, seeded once from the type's.
+    [ -e "$dir/$component.caddy" ] || include_seed "$type" "$component" > "$dir/$component.caddy"
     local conf_tmp
     conf_tmp="$(mktemp "$dir/.$component.conf.XXXXXX")"
     sed -e "s/__C__/$component/g" -e "s/__CU__/$cu/g" -e "s/__DOMAINS__/$*/" "$KATAP_ROOT/templates/$type.conf" > "$conf_tmp"
@@ -344,10 +775,92 @@ Next:
   1. In $dir/$component.conf, set image= (and image_migrate= if present).
   2. katap secrets $project $component, then fill every empty required value.
   3. katap check $project$( [ "$#" -eq 0 ] || printf ', then katap edge reload to serve %s' "$*").
+Its site is generated from its .conf (domains=, redirect=); extras go in $dir/$component.caddy.
 EOF
 }
 
 # --- secrets --------------------------------------------------------------------
+
+# The settings Katap keeps current for the life of a component, recomputed by
+# every `katap apply` and by `katap edge cloudflare|acme` (recompute_live), where
+# every other generated value is made once:
+#   {caddy_ip}         the edge's address on the project's network
+#   {trusted_proxies}  that address, and both fixed addresses of each of the
+#                      project's server-side callers, comma-separated: the proxy
+#                      hops whose X-Forwarded-For the project's APIs believe
+#   {cloudflare}       true when the edge runs in Cloudflare mode, else false
+LIVE_PLACEHOLDER_RE='\{(caddy_ip|trusted_proxies|cloudflare)\}'
+
+trusted_proxies_of() {
+    local project="$1" list c a
+    list="$(caddy_addr_on "$project")"
+    for c in $(components_of "$project"); do
+        server_caller "$project" "$c" || continue
+        for a in $(network_get "$project" slots "$c"); do list+=",$a"; done
+    done
+    printf '%s' "$list"
+}
+
+# <text> with the live placeholders of <project> filled in.
+expand_live() {
+    local project="$1" out="$2" cloudflare=false
+    [ "$(edge_get TLS_MODE)" != cloudflare ] || cloudflare=true
+    if [[ "$out" == *'{caddy_ip}'* ]]; then out="${out//\{caddy_ip\}/$(caddy_addr_on "$project")}"; fi
+    if [[ "$out" == *'{trusted_proxies}'* ]]; then out="${out//\{trusted_proxies\}/$(trusted_proxies_of "$project")}"; fi
+    out="${out//\{cloudflare\}/$cloudflare}"
+    printf '%s' "$out"
+}
+
+# Rewrites, in <project>/<component>'s existing settings, every value its spec
+# makes from a live placeholder alone (no {secret:…}), when it no longer matches:
+# that one line, in place (set_env_key), never the rest of the file. Each key
+# rewritten is added to LIVE_CHANGED as <project>/<component> <KEY>: the running
+# release reads its settings when it starts, so it needs a redeploy.
+LIVE_CHANGED=()
+recompute_live() {
+    local project="$1" component="$2" spec dir line section='' key generator want file
+    spec="$(spec_of "$project" "$component")"
+    dir="$(secrets_dir "$project")"
+    [ -f "$spec" ] && [ -f "$dir/$component.env" ] || return 0
+    declare -A section_file=([app]="$dir/$component.env" [db]="$dir/$component.db.env" [redis]="$dir/$component.redis.env")
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line//__C__/$component}"
+        case "$line" in
+            ''|'#'*) continue ;;
+            '['*']') section="${line#[}"; section="${section%]}"; continue ;;
+        esac
+        key="${line%%=*}"
+        generator="${line#*=}"
+        [[ "$generator" == literal:* ]] && [[ "$generator" =~ $LIVE_PLACEHOLDER_RE ]] && [[ "$generator" != *'{secret:'* ]] || continue
+        file="${section_file[$section]:-}"
+        [ -n "$file" ] && [ -f "$file" ] || continue
+        want="${generator#literal:}"
+        want="${want//\{project\}/$project}"
+        want="${want//\{component\}/$component}"
+        want="$(expand_live "$project" "$want")"
+        if ! grep -q "^$key=" "$file" || [ "$(file_get "$file" "$key")" != "$want" ]; then
+            set_env_key "$file" "$key" "$want" || die "could not write $file; $key is unchanged there."
+            LIVE_CHANGED+=("$project/$component $key")
+        fi
+    done < "$spec"
+}
+
+# The components LIVE_CHANGED names, once each, with the command that applies the
+# change to each running release.
+report_live_changed() {
+    [ "${#LIVE_CHANGED[@]}" -gt 0 ] || return 0
+    local entry seen=' ' id
+    echo "Settings Katap keeps current changed; each takes effect when its component restarts:"
+    printf '  %s\n' "${LIVE_CHANGED[@]}"
+    echo "Restart the ones already serving, with no downtime:"
+    for entry in "${LIVE_CHANGED[@]}"; do
+        id="${entry%% *}"
+        [[ "$seen" == *" $id "* ]] && continue
+        seen+="$id "
+        released "${id%%/*}" "${id#*/}" || continue
+        echo "  katap redeploy ${id%%/*} ${id#*/}"
+    done
+}
 
 pem_one_line() { awk 'BEGIN { ORS = "" } { if (NR > 1) printf "\\n"; printf "%s", $0 }' "$1"; }
 
@@ -358,7 +871,7 @@ cmd_secrets() {
 
     local type spec dir tls_dir
     type="$(conf_get "$project" "$component" type)"
-    spec="$KATAP_ROOT/templates/$type.env.spec"
+    spec="$(spec_of "$project" "$component")"
     [ -f "$spec" ] || die "no secret spec for type '$type'."
     dir="$(secrets_dir "$project")"
     tls_dir="$dir/$component-db-tls"
@@ -377,14 +890,12 @@ cmd_secrets() {
     mkdir -p "$dir"
     chmod 700 "$dir"
 
-    local domain cloudflare caddy_ip frontend_url frontend_origins
+    local domain frontend_url frontend_origins
     domain="$(conf_get "$project" "$component" domains)"
     domain="${domain%% *}"
     frontend_url="$(frontend_of "$project" "$component" url)"
     frontend_origins="$(frontend_of "$project" "$component" origins)"
-    caddy_ip="$(edge_get CADDY_IP)"
-    cloudflare=false
-    [ "$(edge_get TLS_MODE)" != cloudflare ] || cloudflare=true
+    ensure_network_allocated "$project"
 
     # Inside the 0700 secrets directory, so nothing generated is ever readable
     # elsewhere, even briefly.
@@ -442,8 +953,7 @@ cmd_secrets() {
                 out="${out//\{project\}/$project}"
                 out="${out//\{component\}/$component}"
                 out="${out//\{domain\}/$domain}"
-                out="${out//\{caddy_ip\}/$caddy_ip}"
-                out="${out//\{cloudflare\}/$cloudflare}"
+                out="$(expand_live "$project" "$out")"
                 while [[ "$out" =~ \{secret:([A-Z][A-Z0-9_]*)\} ]]; do
                     [ -n "${value[${BASH_REMATCH[1]}]+set}" ] || die "$spec: '$key' uses secret '${BASH_REMATCH[1]}' before it is defined."
                     out="${out//\{secret:${BASH_REMATCH[1]}\}/${value[${BASH_REMATCH[1]}]}}"
@@ -490,18 +1000,18 @@ cmd_secrets() {
     echo "Wrote ${section_file[app]} and its database and Redis files (mode 0600). Fill every empty value marked '# katap:required' before the first deploy."
 }
 
-# The frontend a component's API serves: the one spa or node-ssr component of
-# its project that has domains. <what> is `url` (https:// and its first domain)
+# The frontend a component's API serves: the one component of its project that is
+# a frontend (frontend=true in its .conf: a spa or node-ssr, or a service that says
+# so) and has domains. <what> is `url` (https:// and its first domain)
 # or `origins` (https:// and every domain, comma-separated). Nothing when the
 # project has none or several: which one is the frontend is then the operator's
 # to say.
 frontend_of() {
-    local project="$1" component="$2" what="$3" other found='' type domains
+    local project="$1" component="$2" what="$3" other found='' domains
     for other in $(components_of "$project"); do
         [ "$other" != "$component" ] || continue
-        type="$(conf_get "$project" "$other" type)"
         domains="$(conf_get "$project" "$other" domains)"
-        case "$type" in spa|node-ssr) ;; *) continue ;; esac
+        [ "$(conf_get "$project" "$other" frontend)" = true ] || continue
         [ -n "$domains" ] || continue
         [ -z "$found" ] || return 0
         found="$domains"
@@ -567,7 +1077,7 @@ check_project() {
     done
 
     local files=() f config
-    for f in "$(project_dir "$project")"/*.yml; do
+    for f in "$(state_dir "$project")"/generated/*.yml "$(project_dir "$project")"/*.yml; do
         files+=(-f "$f")
     done
     # From /, as compose_with does.
@@ -588,37 +1098,51 @@ check_project() {
         ( if (($s.profiles // []) | length) == 0 and (($s.healthcheck // {}) | .disable == true) then "\($name): healthcheck disabled" else empty end ),
         ( if (($s.profiles // []) | length) == 0 and ($s.healthcheck == null) then "\($name): long-running service without a healthcheck" else empty end ),
         ( if (($s.profiles // []) | length) > 0 and (($s.restart // "no") != "no") then "\($name): a one-shot service must not restart" else empty end ),
-        ( if ($s.image // "" | test("^(docker\\.io/)?(library/)?(postgres|redis|mysql|mariadb|mongo)[:@]")) and (($s.networks // {}) | has("edge")) then "\($name): a data service is on the edge network" else empty end ),
         ( if ($s.hostname // "") != "" then "\($name): a fixed hostname (worker health keys on it)" else empty end ),
-        ( if (($s.cap_add // []) | length) > 0 then "\($name): adds Linux capabilities" else empty end ),
+        ( if any(($s.networks // {})[]; (. // {}) | (has("ipv4_address") or has("ipv6_address") or has("mac_address") or has("link_local_ips"))) or (($s.mac_address // "") != "") then "\($name): a fixed address; Katap assigns every fixed address" else empty end ),
+        ( if any(($s.networks // {})[]; (. // {}) | ((.aliases // []) | length) > 0) or (($s.container_name // "") != "") or ((($s.links // []) + ($s.external_links // [])) | length) > 0 then "\($name): a network alias, container_name or link; the only names on a project network are the ones Katap gives" else empty end ),
+        ( if (($s.volumes_from // []) | length) > 0 then "\($name): volumes_from" else empty end ),
+        ( if any(($s.volumes // [])[]; .type == "bind" and ((.source // "" | rtrimstr("/")) as $src | ($src == $srv or ($srv | startswith($src + "/")) or $src == "" or ($src | startswith($srv + "/")))) and (((.source // "") | startswith($root + "/lib/")) | not)) then "\($name): bind-mounts \($srv) or a path under it, which holds every project'"'"'s secrets, state and backups" else empty end ),
+        ( if any(($s.volumes // [])[]; .type == "bind" and ((.source // "") | test("^/(run|var/run|home)(/|$)"))) then "\($name): bind-mounts /run, /var/run or /home (the Docker socket, users'"'"' keys)" else empty end ),
+        ( if any(($s.volumes // [])[]; .type == "bind" and ((.source // "") | test("(^|/)\\.\\.?(/|$)"))) then "\($name): a bind-mount path with a . or .. in it; name the path itself" else empty end ),
+        ( if any(($s.volumes // [])[]; .type == "bind" and ((.source // "") | test("^/(var|var/lib)/?$"))) then "\($name): bind-mounts a parent of /var/lib/docker (every project'"'"'s volumes)" else empty end ),
+        ( if (($s.network_mode // "") | . != "" and (startswith("service:") | not)) then "\($name): network_mode \($s.network_mode); a service stays on its project'"'"'s networks" else empty end ),
+        ( if (($s.cap_drop // []) | map(ascii_upcase | ltrimstr("CAP_")) | index("ALL")) == null then "\($name): keeps Linux capabilities; drop them all (cap_drop: [ALL]) and add back only what it needs" else empty end ),
+        ( ([($s.cap_add // [])[] | ascii_upcase | ltrimstr("CAP_")] - ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "NET_BIND_SERVICE"]) as $extra
+          | if ($extra | length) > 0 then "\($name): adds \($extra | join(", ")); a service may add back only CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID and NET_BIND_SERVICE" else empty end ),
+        ( if any(($s.security_opt // [])[]; test("^no-new-privileges(:true)?$")) | not then "\($name): no no-new-privileges:true in security_opt" else empty end ),
+        ( [ (if ($s.mem_limit // null) == null then "mem_limit" else empty end), (if ($s.cpus // null) == null then "cpus" else empty end), (if ($s.pids_limit // null) == null then "pids_limit" else empty end) ]
+          | if length > 0 then "\($name): no \(join(", ")); every service has its limits (docs/reference.md, \"Container limits\")" else empty end ),
         ( if (($s.devices // []) | length) > 0 then "\($name): maps host devices" else empty end ),
         ( if ($s.ipc // "") == "host" then "\($name): host IPC namespace" else empty end ),
         ( if [($s.network_mode // ""), ($s.pid // ""), ($s.ipc // "")] | any(startswith("container:")) then "\($name): shares another container'"'"'s namespace" else empty end ),
         ( if ($s.userns_mode // "") == "host" then "\($name): host user namespace" else empty end ),
         ( if any(($s.security_opt // [])[]; test("unconfined")) then "\($name): an unconfined security profile" else empty end ),
         ( if any(($s.volumes // [])[]; .type == "bind" and ((.source // "") | test("^/(etc|proc|sys|root|boot|dev|var/lib/docker)?/?$|^/(etc|proc|sys|root|boot|dev|var/lib/docker)/"))) then "\($name): bind-mounts a host system path" else empty end )
+    ' --arg srv "$KATAP_SRV" --arg root "$KATAP_ROOT" <<<"$config")"
+    # A project declares only networks of its own, which compose names
+    # <project>_<key>: another network, joined by its name (external or not), is
+    # another project's or the edge's. The project network that Caddy and server-
+    # side callers share is Katap's to attach (slot_rollout), never declared. The
+    # same holds for volumes: one named by hand is another project's data.
+    problems+=$'\n'"$(jq -r --arg p "$project" '
+        ( .networks // {} | to_entries[]
+          | select(.value.external == true or (.value.name // ($p + "_" + .key)) != ($p + "_" + .key) or ((.value.ipam.config // []) | length) > 0)
+          | "network \(.key) (\(.value.name // .key)): a project declares only networks of its own, with no name and no addresses; Katap attaches the project network itself" ),
+        ( .volumes // {} | to_entries[]
+          | select(.value.external == true or (.value.name // ($p + "_" + .key)) != ($p + "_" + .key))
+          | "volume \(.key) (\(.value.name // .key)): an external or named volume; a project mounts only volumes of its own" ),
+        ( .volumes // {} | to_entries[]
+          | select(((.value.driver_opts // {}) | has("device") or ((.o // "") | test("bind"))) or ((.value.driver // "local") != "local"))
+          | "volume \(.key): a volume over a host path or another driver; a project'"'"'s volumes are plain local volumes" )
     ' <<<"$config")"
-    # Raw sockets let a container forge ARP and intercept its neighbours on a shared
-    # bridge: the edge's plain-HTTP hop to every public component, and a project's
-    # database and Redis. Templates drop NET_RAW; a compose file copied from an
-    # older template is warned about, not refused, so an upgrade breaks no deploy.
-    local raw
-    raw="$(jq -r '.services | to_entries[]
-        | select(((.value.cap_drop // []) | map(ascii_upcase) | (index("NET_RAW") or index("ALL") or index("CAP_NET_RAW"))) | not)
-        | .key' <<<"$config")"
-    [ -z "$raw" ] || log "WARNING: project '$project': $(tr '\n' ' ' <<<"$raw")keep NET_RAW; add 'cap_drop: [NET_RAW]' to each in $(project_dir "$project") (docs/security.md)."
-    # A project joins no network but its own and the edge: another project's
-    # network is another project's data services.
-    problems+=$'\n'"$(jq -r '
-        .networks // {} | to_entries[]
-        | select(.value.external == true and .value.name != "katap-edge")
-        | "network \(.value.name): an external network other than katap-edge"
-    ' <<<"$config")"
-    local site
-    site="$(project_dir "$project")/site.caddy"
-    if [ -f "$site" ] && grep -nE '^[[:space:]]*reverse_proxy' "$site" >/dev/null; then
-        problems+=$'\n'"site.caddy: a bare reverse_proxy; proxy through 'import katap_proxy', which sets the client address"
-    fi
+    local include_issue
+    for component in $(components_of "$project"); do
+        include_issue="$(include_problems "$(include_file "$project" "$component")")"
+        [ -z "$include_issue" ] || problems+=$'\n'"$component.caddy: ${include_issue//$'\n'/$'\n'$component.caddy: }"
+    done
+    [ ! -f "$(project_dir "$project")/site.caddy" ] \
+        || problems+=$'\n'"site.caddy: Katap generates every site from katap.json now; move its extras into <component>.caddy and remove it (docs/updating.md)"
 
     local key name services line
     services="$(jq -r '.services | keys[]' <<<"$config")"
@@ -663,15 +1187,9 @@ check_project() {
             load_projects_file "$own"
             for component in $(components_of "$project"); do
                 [ -n "${WANTED[$project/$component/type]+set}" ] || continue
-                for key in type "${JSON_KEYS[@]}"; do
+                for key in type $(owned_keys "${WANTED[$project/$component/type]}"); do
                     [ "$(conf_get "$project" "$component" "$key")" = "${WANTED[$project/$component/$key]}" ] \
                         || problems+=$'\n'"$component.conf: $key differs from $KATAP_PROJECTS_FILE; run 'katap apply'"
-                done
-                local names
-                read -ra names <<<"${WANTED[$project/$component/domains]}"
-                for name in "${names[@]}"; do
-                    site_serves "$site" "$name" \
-                        || log "WARNING: $project/$component: '$name' is not in $site; add it there and run 'katap edge reload'."
                 done
             done
         fi
@@ -702,27 +1220,45 @@ cmd_check() {
 
 # --- edge -----------------------------------------------------------------------
 
+# docker compose for the edge: the published ports outside Cloudflare mode, the
+# tunnel's connector in it.
 edge_compose() {
-    local env_files=() file
+    local env_files=() file files=(-f "$KATAP_ROOT/edge/compose.yml")
     while IFS= read -r file; do
         env_files+=(--env-file "$file")
     done < <(edge_env_files)
+    if [ "$(edge_get TLS_MODE)" = cloudflare ]; then
+        files+=(-f "$KATAP_ROOT/edge/compose.cloudflare.yml")
+    else
+        files+=(-f "$KATAP_ROOT/edge/compose.public.yml")
+    fi
     # From /, as compose_with does.
     (cd / && KATAP_SRV="$KATAP_SRV" KATAP_PROJECTS="$KATAP_PROJECTS" "$KATAP_DOCKER" compose \
-        --project-directory "$KATAP_ROOT/edge" "${env_files[@]}" -f "$KATAP_ROOT/edge/compose.yml" "$@")
+        --project-directory "$KATAP_ROOT/edge" "${env_files[@]}" "${files[@]}" "$@")
 }
 
 edge_reload() {
     mkdir -p "$KATAP_SRV/state"
     exec 8>"$KATAP_SRV/state/.edge.lock"
     flock -w 120 8 || { log "another edge reload is still running."; return 1; }
+    # Written whether or not the edge runs: the next start reads them.
+    render_sites
     if [ -z "$(edge_compose ps -q caddy 2>/dev/null)" ]; then
         log "the edge is not running; start it with 'katap edge up'."
         exec 8>&-
         return 0
     fi
+    # An edge started from another release's Caddyfile keeps the file it started
+    # with (a single-file mount) and would read the new sites against it: it takes
+    # them when `katap edge up` (or a mode switch) recreates it.
+    if ! edge_compose exec -T caddy cat /etc/caddy/Caddyfile 2>/dev/null | cmp -s - "$KATAP_ROOT/edge/Caddyfile"; then
+        log "the edge runs another release's configuration; it takes the sites at 'katap edge up'."
+        exec 8>&-
+        return 0
+    fi
     # Validates before swapping: a broken site file leaves the old config serving.
     local status=0
+    edge_attach_all
     edge_compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile || status=1
     exec 8>&-
     return "$status"
@@ -731,8 +1267,12 @@ edge_reload() {
 cmd_edge() {
     case "${1:-}" in
         up)
-            mkdir -p "$KATAP_SRV/edge/certs"
-            edge_compose up -d --wait
+            mkdir -p "$KATAP_SRV/state"
+            exec 8>"$KATAP_SRV/state/.edge.lock"
+            flock -w 120 8 || die "another edge operation is still running; run 'katap edge up' again."
+            render_sites
+            exec 8>&-
+            edge_compose up -d --wait --remove-orphans
             # The Caddyfile is a single-file bind mount, which keeps the file it was
             # started with: an upgrade replaces the file, so a running edge would go
             # on serving the old one. Recreated only when the two differ.
@@ -744,6 +1284,8 @@ cmd_edge() {
                 log "the edge's configuration changed; restarting it."
                 edge_compose up -d --wait --force-recreate caddy
             fi
+            # A new or recreated container has joined no project network yet.
+            edge_attach_all
             exec 8>&-
             ;;
         reload)
@@ -780,121 +1322,153 @@ set_env_key() {
     mv "$tmp" "$file" || return 1
 }
 
-# Every nestjs-api component's TRUST_CLOUDFLARE_HEADERS, set to <value>. The
-# components whose running release needs a deploy to pick it up are left in
-# TRUST_CHANGED. Dies on the first file it cannot write.
-TRUST_CHANGED=()
-set_cloudflare_trust() {
-    local trust="$1" project component file
-    TRUST_CHANGED=()
+# recompute_live for every component of every project on this host.
+recompute_all_live() {
+    local project component
+    LIVE_CHANGED=()
+    # The caller holds every project's lock (lock_all_projects), as apply holds
+    # one project's when it writes them: one write never undoes another.
     for project in $(all_projects); do
         for component in $(components_of "$project"); do
-            [ "$(conf_get "$project" "$component" type)" = nestjs-api ] || continue
-            file="$(secrets_dir "$project")/$component.env"
-            if [ ! -f "$file" ] || ! grep -q '^TRUST_CLOUDFLARE_HEADERS=' "$file"; then continue; fi
-            [ "$(file_get "$file" TRUST_CLOUDFLARE_HEADERS)" != "$trust" ] || continue
-            set_env_key "$file" TRUST_CLOUDFLARE_HEADERS "$trust" \
-                || die "could not write $file; TRUST_CLOUDFLARE_HEADERS is unchanged there."
-            TRUST_CHANGED+=("$project/$component")
+            recompute_live "$project" "$component"
         done
     done
 }
 
-# Reads one PEM block from the terminal: every line up to its END line. A private
-# key is read without echo, so it never lands in the terminal's scrollback.
-read_pem() {
-    local what="$1" secret="${2:-}" line pem=''
+# Takes every project's lock, each on a descriptor of its own, or none: on a
+# project still busy after 300s it lets go of the others and returns 1, having
+# changed nothing.
+LOCKED_FDS=()
+lock_all_projects() {
+    local project fd
+    LOCKED_FDS=()
+    for project in $(all_projects); do
+        ensure_state "$project"
+        exec {fd}>"$(state_dir "$project")/.lock"
+        if ! flock -w "${KATAP_LOCK_WAIT:-300}" "$fd"; then
+            exec {fd}>&-
+            unlock_all_projects
+            log "another operation on '$project' is still running."
+            return 1
+        fi
+        LOCKED_FDS+=("$fd")
+    done
+}
+unlock_all_projects() {
+    local fd
+    for fd in ${LOCKED_FDS[@]+"${LOCKED_FDS[@]}"}; do exec {fd}>&-; done
+    LOCKED_FDS=()
+}
+
+# Reads a secret from the terminal without echo, so it never lands in scrollback.
+read_secret() {
+    local what="$1" secret=''
     printf 'Paste the %s, then press Enter:\n' "$what" > /dev/tty
-    if [ -n "$secret" ]; then TTY_ECHO_OFF=true; stty -echo < /dev/tty 2>/dev/null || true; fi
-    while IFS= read -r line < /dev/tty; do
-        pem+="$line"$'\n'
-        [[ "$line" != -----END\ * ]] || break
-    done
-    [ -z "$secret" ] || { stty echo < /dev/tty 2>/dev/null || true; TTY_ECHO_OFF=false; printf '(received)\n' > /dev/tty; }
-    printf '%s' "$pem"
+    TTY_ECHO_OFF=true
+    stty -echo < /dev/tty 2>/dev/null || true
+    IFS= read -r secret < /dev/tty || true
+    stty echo < /dev/tty 2>/dev/null || true
+    TTY_ECHO_OFF=false
+    printf '(received)\n' > /dev/tty
+    printf '%s' "$secret"
 }
 
-# Behind Cloudflare's proxy: the edge serves a Cloudflare Origin CA certificate,
-# admits only Cloudflare (its origin-pull client certificate and address ranges),
-# and takes the client address from CF-Connecting-IP. Applications are told to
-# trust Cloudflare's headers only once the edge admits nobody else.
+# Switches the edge to <mode>, with every site rendered for it and every live
+# setting recomputed (an application trusts Cloudflare's headers only while the
+# edge admits nothing else). Returns 1, with the edge back in the mode it was in,
+# when the edge does not start.
+edge_switch_mode() {
+    local mode="$1" edge_env="$KATAP_SRV/edge/edge.env" before
+    [ -f "$edge_env" ] || (umask 022 && : > "$edge_env")
+    before="$(edge_get TLS_MODE)"
+    # Every project held first, so no deploy runs on settings half rewritten and
+    # nothing below can stop part-way on a busy project.
+    lock_all_projects || return 1
+    set_env_key "$edge_env" TLS_MODE "$mode" || { unlock_all_projects; die "could not write $edge_env; the edge is unchanged."; }
+    # Leaving Cloudflare mode, applications stop trusting its headers before the
+    # edge admits everyone; entering it, only once the edge admits nothing else.
+    [ "$mode" = cloudflare ] || recompute_all_live
+    mkdir -p "$KATAP_SRV/state"
+    exec 8>"$KATAP_SRV/state/.edge.lock"
+    if ! flock -w 120 8; then
+        set_env_key "$edge_env" TLS_MODE "${before:-acme}" || true
+        recompute_all_live
+        unlock_all_projects
+        log "another edge operation is still running."
+        return 1
+    fi
+    render_sites
+    if ! edge_compose up -d --wait --remove-orphans; then
+        set_env_key "$edge_env" TLS_MODE "${before:-acme}" || true
+        render_sites
+        edge_compose up -d --wait --remove-orphans || true
+        edge_attach_all || true
+        exec 8>&-
+        # Settings follow the mode that serves again.
+        recompute_all_live
+        unlock_all_projects
+        return 1
+    fi
+    edge_attach_all
+    exec 8>&-
+    [ "$mode" != cloudflare ] || recompute_all_live
+    unlock_all_projects
+}
+
+# Behind Cloudflare Tunnel: the tunnel's connector dials out to Cloudflare and
+# passes each request to Caddy over the edge's private network, so this host takes
+# no inbound connection at all, and Caddy believes CF-Connecting-IP from that
+# connector alone. The token comes from Cloudflare's dashboard (Zero Trust →
+# Networks → Tunnels → Create a tunnel → Cloudflared): a file holding it, or pasted.
 edge_cloudflare() {
-    local certs="$KATAP_SRV/edge/certs" cert key work name
-    work="$(mktemp -d)"
-    CLEANUP+=("$work")
-    chmod 700 "$work"
+    local token dir file previous=''
     case "$#" in
-        2)
-            cp -- "$1" "$work/origin.pem" || die "cannot read $1 (the deploy user reads it; put it somewhere it can, or paste it: katap edge cloudflare)."
-            cp -- "$2" "$work/origin.key" || die "cannot read $2 (the deploy user reads it; put it somewhere it can, or paste it: katap edge cloudflare)."
-            ;;
+        1) token="$(tr -d '[:space:]' < "$1")" || die "cannot read $1 (the deploy user reads it; put it somewhere it can, or paste it: katap edge cloudflare)." ;;
         0)
-            { : < /dev/tty; } 2>/dev/null || die "no terminal to paste on; run: katap edge cloudflare <origin.pem> <origin.key>"
-            read_pem "Origin Certificate (from Cloudflare: SSL/TLS → Origin Server → Create Certificate)" > "$work/origin.pem"
-            read_pem "Private Key that came with it" secret > "$work/origin.key"
+            { : < /dev/tty; } 2>/dev/null || die "no terminal to paste on; run: katap edge cloudflare <file holding the tunnel token>"
+            token="$(read_secret "tunnel token (Cloudflare dashboard: Zero Trust → Networks → Tunnels → your tunnel → the token in its install command)")"
+            token="${token//[[:space:]]/}"
             ;;
-        *) die "usage: katap edge cloudflare [<origin.pem> <origin.key>]" ;;
+        *) die "usage: katap edge cloudflare [<file holding the tunnel token>]" ;;
     esac
-    cert="$(openssl x509 -in "$work/origin.pem" -noout -pubkey 2>/dev/null)" || die "that is not a PEM certificate; nothing was changed."
-    key="$(openssl pkey -in "$work/origin.key" -pubout 2>/dev/null)" || die "that is not a PEM private key; nothing was changed."
-    [ "$cert" = "$key" ] || die "the private key does not belong to the certificate; nothing was changed."
+    # A tunnel token is base64 of {"a": account, "t": tunnel id, "s": secret}.
+    if ! [[ "$token" =~ ^[A-Za-z0-9+/=_-]+$ ]] || [ "${#token}" -lt 40 ] || [ "${#token}" -gt 4096 ] \
+        || ! base64 -d <<<"$token" 2>/dev/null | jq -e '(.a | type == "string") and (.t | type == "string") and (.s | type == "string")' >/dev/null 2>&1; then
+        die "that is not a Cloudflare tunnel token; nothing was changed."
+    fi
 
-    # The files in use are kept aside until the edge has started with the new ones.
-    mkdir -p "$certs" "$work/previous"
-    for name in origin.pem origin.key cf-origin-pull-ca.pem; do
-        [ ! -f "$certs/$name" ] || cp -p -- "$certs/$name" "$work/previous/$name"
-    done
-    install -m 0644 "$work/origin.pem" "$certs/origin.pem"
-    install -m 0600 "$work/origin.key" "$certs/origin.key"
-    install -m 0644 "$KATAP_ROOT/edge/cloudflare-origin-pull-ca.pem" "$certs/cf-origin-pull-ca.pem"
-
-    local edge_env="$KATAP_SRV/edge/edge.env" before
-    [ -f "$edge_env" ] || (umask 022 && : > "$edge_env")
-    before="$(edge_get TLS_MODE)"
-    set_env_key "$edge_env" TLS_MODE cloudflare || die "could not write $edge_env; nothing else was changed."
-    # Already in Cloudflare mode, nothing in the edge's configuration changes, so it
-    # is recreated to load the new files; a pair it cannot load brings the old back.
-    local up=(up -d --wait)
-    [ "$before" != cloudflare ] || up+=(--force-recreate caddy)
-    if ! edge_compose "${up[@]}"; then
-        for name in origin.pem origin.key cf-origin-pull-ca.pem; do
-            if [ -f "$work/previous/$name" ]; then cp -p -- "$work/previous/$name" "$certs/$name"; else rm -f -- "${certs:?}/$name"; fi
+    dir="$KATAP_SRV/edge/cloudflared"
+    file="$dir/tunnel.env"
+    (umask 077 && mkdir -p "$dir")
+    chmod 700 "$dir"
+    [ ! -f "$file" ] || previous="$(cat "$file")"
+    (umask 077 && printf 'TUNNEL_TOKEN=%s\n' "$token" > "$file.new" && mv "$file.new" "$file")
+    if ! edge_switch_mode cloudflare; then
+        if [ -n "$previous" ]; then (umask 077 && printf '%s\n' "$previous" > "$file"); else rm -f "$file"; fi
+        die "the edge did not start in Cloudflare mode; it is back in its previous mode."
+    fi
+    local caddy_ip
+    caddy_ip="$(edge_get CADDY_IP)"
+    echo "The edge now takes requests only from Cloudflare Tunnel; this host needs no inbound"
+    echo "port 80 or 443. In the tunnel's Public Hostnames, add each of these names with"
+    echo "Service HTTP, URL $caddy_ip:80 (Cloudflare then points its DNS at the tunnel):"
+    local p c
+    for p in $(all_projects); do
+        for c in $(components_of "$p"); do
+            for d in $(conf_get "$p" "$c" domains) $(conf_get "$p" "$c" redirect); do printf '  %s\n' "$d"; done
         done
-        set_env_key "$edge_env" TLS_MODE "${before:-acme}" || true
-        edge_compose "${up[@]}" || true
-        die "the edge did not start in Cloudflare mode; it is back in ${before:-acme} mode with its previous certificate."
-    fi
-    set_cloudflare_trust true
-    echo "The edge now admits only Cloudflare. Turn on SSL/TLS → Origin Server →"
-    echo "Authenticated Origin Pulls → Global, and set SSL/TLS encryption to Full (strict)."
-    if [ "${#TRUST_CHANGED[@]}" -gt 0 ]; then
-        echo "Set TRUST_CLOUDFLARE_HEADERS=true for these; it takes effect on their next deploy:"
-        printf '  %s\n' "${TRUST_CHANGED[@]}"
-    fi
+    done
+    report_live_changed
 }
 
-# Back to Let's Encrypt. Applications stop trusting Cloudflare's headers first,
-# and the edge strips them outside Cloudflare mode: once it admits everyone, a
-# client could otherwise set its own address.
+# Back to Let's Encrypt, on ports 80 and 443. Applications stop trusting
+# Cloudflare's headers first, and the edge strips them outside Cloudflare mode.
 edge_acme() {
-    local edge_env="$KATAP_SRV/edge/edge.env" before
-    set_cloudflare_trust false
-    [ -f "$edge_env" ] || (umask 022 && : > "$edge_env")
-    before="$(edge_get TLS_MODE)"
-    set_env_key "$edge_env" TLS_MODE acme || die "could not write $edge_env; the edge is unchanged."
-    if ! edge_compose up -d --wait; then
-        # Back to the mode that was serving. Applications already distrust
-        # Cloudflare's headers, which is safe in either mode.
-        set_env_key "$edge_env" TLS_MODE "${before:-acme}" || true
-        edge_compose up -d --wait || true
-        die "the edge did not start in acme mode; it is back in ${before:-acme} mode. Check: docker compose -p katap-edge logs caddy"
-    fi
-    echo "The edge now gets its certificates from Let's Encrypt."
-    if [ "${#TRUST_CHANGED[@]}" -gt 0 ]; then
-        echo "Set TRUST_CLOUDFLARE_HEADERS=false for these; it takes effect on their next deploy"
-        echo "(the edge already removes Cloudflare's headers from every request):"
-        printf '  %s\n' "${TRUST_CHANGED[@]}"
-    fi
+    edge_switch_mode acme \
+        || die "the edge did not start in acme mode; it is back in its previous mode. Check: docker compose -p katap-edge logs caddy"
+    echo "The edge now gets its certificates from Let's Encrypt (and removes Cloudflare's"
+    echo "headers from every request). Point each name's DNS back at this server (A records)."
+    report_live_changed
 }
 
 # --- deploy / rollback ----------------------------------------------------------
@@ -1045,27 +1619,256 @@ rollback_lines() {
     die "$main is not a release the database ran before the one now serving (never deployed here with that migrate image, or cut off by a restore); deploy it instead of rolling back to it."
 }
 
+# Smoke-checks <host> (a container's name, on the project's own network) with the
+# component's smoke_path and smoke_body. Nothing to check without a smoke_path.
 smoke() {
-    local project="$1" component="$2" service port path body
-    service="$(conf_get "$project" "$component" smoke_service)"
+    local project="$1" component="$2" host="$3" port path body
     port="$(conf_get "$project" "$component" port)"
     path="$(conf_get "$project" "$component" smoke_path)"
     body="$(conf_get "$project" "$component" smoke_body)"
-    [ -n "$service" ] || return 0
+    [ -n "$(conf_get "$project" "$component" smoke_service)" ] || return 0
 
     "$KATAP_DOCKER" run --rm --network "${project}_default" --entrypoint sh \
         -e SMOKE_ATTEMPTS -e SMOKE_INTERVAL_SECONDS \
         -v "$KATAP_ROOT/lib/smoke-check.sh:/katap/smoke-check.sh:ro" \
-        "$CURL_IMAGE" /katap/smoke-check.sh "http://$service:$port$path" "$body"
+        "$CURL_IMAGE" /katap/smoke-check.sh "http://$host:$port$path" "$body"
 }
 
+# Refuses to start a second copy of <service> when the host lacks the memory its
+# mem_limit (<limit>, bytes) allows: the release serving keeps its memory while the
+# new one starts.
+require_headroom() {
+    local project="$1" service="$2" limit="$3" available
+    [[ "$limit" =~ ^[0-9]+$ ]] || return 0
+    available="$(awk '/^MemAvailable:/ { print $2 * 1024; exit }' "${KATAP_MEMINFO:-/proc/meminfo}" 2>/dev/null || true)"
+    [[ "$available" =~ ^[0-9]+$ ]] || return 0
+    [ "$available" -ge "$limit" ] && return 0
+    log "$project/$service: the new release needs up to $((limit / 1048576)) MiB beside the one serving, and $((available / 1048576)) MiB are available; the current release keeps serving. Free memory, or lower its mem_limit."
+    return 1
+}
+
+# Refuses to start a released component whose database volume is gone: compose
+# would make an empty one, the database would initialise into it, and the
+# application would serve no data while the dumps of the real data rotate out.
+# A volume renamed by an edited compose file is the usual cause.
+require_data_volumes() {
+    local project="$1" component="$2" config="$3" service name
+    released "$project" "$component" || return 0
+    service="$(conf_get "$project" "$component" backup)"
+    [ -n "$service" ] || return 0
+    for name in $(jq -r --arg s "$service" '. as $c | ($c.services[$s].volumes // [])[] | select(.type == "volume") | .source as $k | ($c.volumes[$k].name // $k)' <<<"$config"); do
+        "$KATAP_DOCKER" volume inspect "$name" >/dev/null 2>&1 && continue
+        log "$project/$component has a release serving, but its database volume $name does not exist; refusing to start an empty database in its place. Put the volume back (a renamed volume in the compose file?), or restore a dump (docs/operations.md)."
+        return 1
+    done
+}
+
+# The network a component joins when katap.json gives it "cloudMetadata": true:
+# the only one whose containers the host's firewall lets reach the cloud's
+# metadata server (host/firewall.sh). Containers on it cannot reach each other.
+CLOUD_NETWORK=katap-cloud
+ensure_cloud_network() {
+    local subnet have
+    subnet="$(edge_get KATAP_CLOUD_SUBNET)"
+    [[ "$subnet" =~ $CIDR_RE ]] || die "KATAP_CLOUD_SUBNET ($subnet) must be an IPv4 network (edge.env)."
+    if have="$("$KATAP_DOCKER" network inspect -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$CLOUD_NETWORK" 2>/dev/null)"; then
+        [ "$have" = "$subnet" ] || die "network $CLOUD_NETWORK exists with subnet '$have', not $subnet (KATAP_CLOUD_SUBNET)."
+        return 0
+    fi
+    "$KATAP_DOCKER" network create --driver bridge --subnet "$subnet" -o com.docker.network.bridge.enable_icc=false \
+        --label katap.network=cloud "$CLOUD_NETWORK" >/dev/null || die "could not create network $CLOUD_NETWORK."
+}
+
+# Joins container <id> to the cloud network when its component asked, as its
+# default route, so what it sends to the metadata server leaves from that network.
+attach_cloud() {
+    local project="$1" component="$2" id="$3"
+    [ "$(conf_get "$project" "$component" cloud_metadata)" = true ] || return 0
+    ensure_cloud_network
+    attached_to "$id" "$CLOUD_NETWORK" && return 0
+    "$KATAP_DOCKER" network connect --gw-priority 100 "$CLOUD_NETWORK" "$id" >/dev/null
+}
+
+# Whether container <id> holds <alias> on network <net>.
+has_alias() {
+    local aliases
+    aliases="$("$KATAP_DOCKER" inspect -f "{{with index .NetworkSettings.Networks \"$2\"}}{{range .Aliases}}{{.}} {{end}}{{end}}" "$1" 2>/dev/null)" || return 1
+    [[ " $aliases " == *" $3 "* ]]
+}
+
+# Waits up to <seconds> for container <id> to be healthy (or, with no healthcheck,
+# running). Fails at once when it is unhealthy or has stopped.
+wait_healthy() {
+    local id="$1" deadline=$((SECONDS + $2)) state
+    while :; do
+        state="$("$KATAP_DOCKER" inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$id" 2>/dev/null)" || return 1
+        case "$state" in
+            'running healthy'|'running none') return 0 ;;
+            running\ unhealthy) return 1 ;;
+            running\ *) ;;
+            *) return 1 ;;
+        esac
+        [ "$SECONDS" -lt "$deadline" ] || return 1
+        sleep "${KATAP_HEALTH_POLL:-2}"
+    done
+}
+
+# Whether a component calls its project's APIs from its server: it then gets fixed
+# addresses, which those APIs trust ({trusted_proxies}).
+server_caller() { [ "$(conf_get "$1" "$2" server_caller)" = true ]; }
+
+# Starts a new copy of <component>'s served container (the service named after it)
+# beside the one serving, and switches to it only once it is healthy and passes the
+# smoke check: it then takes the component's alias on the project network, which
+# Caddy and the project's server-side callers use, and the old copy stops, its
+# grace period draining what it was serving. A copy that fails never has the alias,
+# so it never takes traffic; the one serving is never touched until then.
+slot_rollout() {
+    local project="$1" component="$2" env_file="$3" service="$2" net id ids old=() new=()
+    net="$(project_network "$project")"
+    ensure_network_allocated "$project"
+    ensure_project_network "$project"
+    ids="$(compose_with "$project" "$env_file" ps -a -q "$service")" || return 1
+    local running=() aliased=()
+    for id in $ids; do
+        if [ "$("$KATAP_DOCKER" inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" = true ]; then
+            running+=("$id")
+            ! has_alias "$id" "$net" "$project-$component" || aliased+=("$id")
+        else
+            # Stopped (a restore stops them): serves nothing, and up would start it.
+            "$KATAP_DOCKER" rm -f "$id" >/dev/null 2>&1 || true
+        fi
+    done
+    # The copies serving hold the alias. A running copy without it, while another
+    # has it, is one an interrupted rollout left (it never took traffic): removed,
+    # so it neither holds a fixed address nor runs beside the release. With no
+    # copy holding the alias (the first rollout of a component), every running
+    # copy is still serving the way it did before.
+    if [ "${#aliased[@]}" -gt 1 ]; then
+        # Two copies with the alias: a rollout interrupted between its takeover
+        # and stopping the copy before it. The newest passed its checks last; the
+        # others go, so a server-side caller's two fixed addresses are free again.
+        local newest
+        newest="$(for id in "${aliased[@]}"; do printf '%s %s\n' "$("$KATAP_DOCKER" inspect -f '{{.Created}}' "$id" 2>/dev/null)" "$id"; done | sort | tail -n 1 | cut -d' ' -f2)"
+        [ -n "$newest" ] || newest="${aliased[-1]}"
+        aliased=("$newest")
+    fi
+    if [ "${#aliased[@]}" -gt 0 ]; then
+        old=("${aliased[@]}")
+        for id in "${running[@]}"; do
+            [[ " ${aliased[*]} " == *" $id "* ]] && continue
+            log "removing a $service an interrupted rollout left behind."
+            "$KATAP_DOCKER" stop "$id" >/dev/null 2>&1 || true
+            "$KATAP_DOCKER" rm -f "$id" >/dev/null 2>&1 || true
+        done
+    else
+        old=(${running[@]+"${running[@]}"})
+    fi
+    local config deps
+    config="$(compose_with "$project" "$env_file" config --format json)" || return 1
+    require_data_volumes "$project" "$component" "$config" || return 1
+    # What it depends on (its database) is started as before, never scaled.
+    deps="$(jq -r --arg s "$service" '(.services[$s].depends_on // {}) | keys[]' <<<"$config")"
+    if [ -n "$deps" ]; then
+        # shellcheck disable=SC2086 # a list of service names
+        compose_with "$project" "$env_file" up -d --wait --wait-timeout 300 $deps || return 1
+    fi
+    require_headroom "$project" "$service" "$(jq -r --arg s "$service" '.services[$s].mem_limit // empty' <<<"$config")" || return 1
+
+    log "starting a new $service beside the one serving."
+    local status=0
+    # Without --wait: compose would wait on every copy, the serving one too, and an
+    # unhealthy serving copy would then refuse the very release meant to replace
+    # it. The new copy is judged on its own health, below.
+    compose_with "$project" "$env_file" up -d --no-deps --no-recreate \
+        --scale "$service=$(( ${#old[@]} + 1 ))" "$service" || status=1
+    ids="$(compose_with "$project" "$env_file" ps -a -q "$service")" || ids=''
+    for id in $ids; do
+        [[ " ${old[*]} " == *" $id "* ]] || new+=("$id")
+    done
+    discard() {
+        # Stopped first: its own grace period lets an in-process worker finish.
+        if [ "${#new[@]}" -gt 0 ]; then
+            "$KATAP_DOCKER" stop "${new[@]}" >/dev/null 2>&1 || true
+            "$KATAP_DOCKER" rm -f "${new[@]}" >/dev/null 2>&1 || true
+        fi
+        log "$1; the release serving is unchanged."
+        return 1
+    }
+    [ "$status" = 0 ] || { discard "the new $service could not be started"; return 1; }
+    [ "${#new[@]}" -eq 1 ] || { discard "expected one new $service container, found ${#new[@]}"; return 1; }
+    wait_healthy "${new[0]}" 300 || { discard "the new $service did not become healthy"; return 1; }
+
+    # On the project network from the start, at its fixed address for a server-side
+    # caller (the one the copy serving does not hold), so its own server can already
+    # call the project's APIs during its smoke check; without the alias Caddy
+    # proxies to, so it takes no traffic until that check passed.
+    local connect=() slot held
+    if server_caller "$project" "$component"; then
+        held=''
+        for id in "${old[@]}"; do
+            held+=" $("$KATAP_DOCKER" inspect -f "{{with index .NetworkSettings.Networks \"$net\"}}{{.IPAddress}}{{end}}" "$id" 2>/dev/null)"
+        done
+        for slot in $(network_get "$project" slots "$component"); do
+            [[ " $held " == *" $slot "* ]] || { connect+=(--ip "$slot"); break; }
+        done
+        [ "${#connect[@]}" -eq 2 ] || { discard "'$project/$component' has no free fixed address; run 'katap apply'"; return 1; }
+    fi
+    "$KATAP_DOCKER" network connect ${connect[@]+"${connect[@]}"} "$net" "${new[0]}" >/dev/null \
+        || { discard "could not attach the new $service to $net"; return 1; }
+    attach_cloud "$project" "$component" "${new[0]}" || { discard "could not attach the new $service to $CLOUD_NETWORK"; return 1; }
+
+    local name
+    name="$("$KATAP_DOCKER" inspect -f '{{.Name}}' "${new[0]}" 2>/dev/null)"
+    name="${name#/}"
+    [ -n "$name" ] || { discard "could not read the new $service's name"; return 1; }
+    smoke "$project" "$component" "$name" || { discard "the new $service failed its smoke check"; return 1; }
+
+    # Docker gives an alias only when a container joins a network: joined again,
+    # at the same address, under the component's alias. From here it takes traffic.
+    "$KATAP_DOCKER" network disconnect "$net" "${new[0]}" >/dev/null 2>&1 || true
+    "$KATAP_DOCKER" network connect ${connect[@]+"${connect[@]}"} --alias "$project-$component" "$net" "${new[0]}" >/dev/null \
+        || { discard "could not give the new $service its alias on $net"; return 1; }
+    log "the new $service is serving; stopping the one before it."
+    for id in "${old[@]}"; do
+        # Its own stop_grace_period, which compose gave the container.
+        "$KATAP_DOCKER" stop "$id" >/dev/null 2>&1 || true
+        "$KATAP_DOCKER" rm -f "$id" >/dev/null 2>&1 || true
+    done
+}
+
+# Takes every copy of <component>'s served container out of service: off its
+# alias, stopped, removed.
+withdraw_served() {
+    local project="$1" component="$2" env_file="$3" id
+    for id in $(compose_with "$project" "$env_file" ps -a -q "$component" 2>/dev/null); do
+        "$KATAP_DOCKER" network disconnect "$(project_network "$project")" "$id" >/dev/null 2>&1 || true
+        "$KATAP_DOCKER" stop "$id" >/dev/null 2>&1 || true
+        "$KATAP_DOCKER" rm -f "$id" >/dev/null 2>&1 || true
+    done
+}
+
+# Brings up a release: the served container by slot_rollout, then every other
+# long-running service in .conf rollout= (a worker), recreated in place once the
+# new release serves, so a release that fails its checks never ran a separate
+# worker (a worker inside the served container, as nestjs-api-starter's, does
+# run while that copy is checked).
+# Returns 1 when the release serving was never replaced (nothing to roll back),
+# 2 when the new release took over and a later service failed.
 rollout() {
     local project="$1" component="$2" env_file="$3" service
+    if [[ " $(conf_get "$project" "$component" rollout) " == *" $component "* ]]; then
+        slot_rollout "$project" "$component" "$env_file" || return 1
+    fi
     for service in $(conf_get "$project" "$component" rollout); do
+        [ "$service" != "$component" ] || continue
         log "starting $service."
-        compose_with "$project" "$env_file" up -d --wait --wait-timeout 300 "$service" || return 1
+        compose_with "$project" "$env_file" up -d --wait --wait-timeout 300 --no-deps "$service" || return 2
+        local id
+        for id in $(compose_with "$project" "$env_file" ps -q "$service"); do
+            attach_cloud "$project" "$component" "$id" || return 2
+        done
     done
-    smoke "$project" "$component"
 }
 
 # The command that shows why a release never became healthy: its services' own
@@ -1222,6 +2025,10 @@ release() {
     printf '%s\n' "$lines" >> "$candidate"
 
     ensure_images "$lines"
+    # Before the dump and any one-shot: `compose run` would create a missing data
+    # volume, and a migration would then fill an empty database.
+    require_data_volumes "$project" "$component" "$(compose_with "$project" "$candidate" config --format json)" \
+        || die "$mode of '$project/$component' refused; nothing was changed."
 
     if [ "$mode" = deploy ]; then
         backup_component "$project" "$component" predeploy || die "the pre-deploy dump failed; nothing was changed."
@@ -1250,29 +2057,63 @@ release() {
         done
     fi
 
-    if ! rollout "$project" "$component" "$candidate"; then
+    local outcome=0
+    rollout "$project" "$component" "$candidate" || outcome=$?
+    if [ "$outcome" = 1 ] && grep -qE "^IMAGE_${cu}=" "$current"; then
+        echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) failed $component $(tr '\n' ' ' <<<"$lines")" >> "$state/history"
+        die "$mode of '$project/$component' failed before it took over; the release before it keeps serving, untouched. See why on the server: $(why_command "$project" "$component")"
+    fi
+    if [ "$outcome" != 0 ]; then
         if grep -qE "^IMAGE_${cu}=" "$current"; then
             log "the new release is not healthy; rolling back to the release before it."
             echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) failed $component $(tr '\n' ' ' <<<"$lines")" >> "$state/history"
             rollout "$project" "$component" "$current" \
-                || die "$mode of '$project/$component' failed, and so did putting the release before it back: the component may be down. See why on the server: $(why_command "$project" "$component")"
+                || die "$mode of '$project/$component' failed, and so did putting the release before it back: the new release may still serve, unrecorded, or the component may be down. See why on the server: $(why_command "$project" "$component")"
             die "$mode of '$project/$component' failed and was rolled back. See why on the server: $(why_command "$project" "$component")"
         fi
         echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) failed $component $(tr '\n' ' ' <<<"$lines")" >> "$state/history"
-        die "$mode of '$project/$component' failed; there is no earlier release to roll back to. See why on the server: $(why_command "$project" "$component")"
+        # Nothing may run a release images.env does not record: one that took over
+        # before a later service failed is withdrawn, with its other services.
+        withdraw_served "$project" "$component" "$candidate"
+        local other
+        for other in $(conf_get "$project" "$component" rollout); do
+            [ "$other" = "$component" ] || compose_with "$project" "$candidate" rm -s -f "$other" >/dev/null 2>&1 || true
+        done
+        die "$mode of '$project/$component' failed; there is no earlier release to roll back to, and nothing of it serves. See why on the server: $(why_command "$project" "$component")"
     fi
 
     mv "$candidate" "$current"
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $mode $component $(tr '\n' ' ' <<<"$lines")" >> "$state/history"
     log "$mode of '$project/$component' is serving."
     # No edge reload here: it would publish every project's site file, and a deploy
-    # key speaks for one component. Caddy finds the new containers by name; site
-    # changes go live with `katap edge reload`.
+    # key speaks for one component. Caddy finds the new container by its alias on
+    # the project network; site changes go live with `katap edge reload`.
 }
 
 cmd_deploy() {
     [ "$#" -ge 3 ] || die "usage: katap deploy <project> <component> <image@sha256:…> [migrate=<image@sha256:…>]"
     release deploy "$@"
+}
+
+# Restarts a component on the release it is serving, with no downtime (rollout):
+# how a changed setting reaches a running release. No dump, no one-shots.
+cmd_redeploy() {
+    [ "$#" -eq 2 ] || die "usage: katap redeploy <project> <component>"
+    local project="$1" component="$2"
+    require_component "$project" "$component"
+    lock_project "$project"
+    released "$project" "$component" || die "'$project/$component' has no release serving; deploy one."
+    require_filled_secrets "$project" "$component"
+    CHECK_DRIFT=false
+    check_project "$project" || die "fix the project contract before redeploying."
+    local outcome=0
+    rollout "$project" "$component" "$(images_file "$project")" || outcome=$?
+    case "$outcome" in
+        0) ;;
+        1) die "the redeploy of '$project/$component' failed before it took over; the copy serving is unchanged. See why on the server: $(why_command "$project" "$component")" ;;
+        *) die "the redeploy of '$project/$component' took over, then a later service failed to start; the release is serving without it. See why on the server: $(why_command "$project" "$component")" ;;
+    esac
+    log "'$project/$component' restarted on the release it serves."
 }
 
 cmd_rollback() {
@@ -1402,8 +2243,11 @@ backup_component() {
     log "dumping $project/$service to $file."
     # A dump waiting on a lock (a migration's ALTER TABLE) gives up instead of
     # stalling every query queued behind both.
+    # The database is the one its container was made with (APP_DB_NAME in its
+    # <component>.db.env; app when unset), read inside the container itself.
+    # shellcheck disable=SC2016 # expanded inside the container
     if ! (umask 077 && compose "$project" exec -T "$service" \
-        pg_dump -U postgres -d app -Fc --lock-wait-timeout=300s > "$file.partial"); then
+        sh -c 'exec pg_dump -U postgres -d "${APP_DB_NAME:-app}" -Fc --lock-wait-timeout=300s' > "$file.partial"); then
         rm -f "$file.partial"
         log "$project/$component: the database dump failed."
         return 1
@@ -1514,8 +2358,34 @@ cmd_restore() {
     ensure_images "$lines"
 
     psql_admin() { compose "$project" exec -T "$service" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres "$@"; }
-    local rollout_services current state candidate
-    rollout_services="$(conf_get "$project" "$component" rollout)"
+    # The database and role the container was made with (db_identity), and the
+    # scratch database the dump goes into beside it.
+    local identity db owner scratch
+    # shellcheck disable=SC2016 # expanded inside the container
+    identity="$(compose "$project" exec -T "$service" sh -c 'printf "%s %s" "${APP_DB_NAME:-app}" "${APP_DB_USER:-app}"')" \
+        || die "could not read $service's database name; nothing was changed."
+    read -r db owner <<<"$identity"
+    [[ "$db" =~ ^[a-z_][a-z0-9_]{0,50}$ ]] && [[ "$owner" =~ ^[a-z_][a-z0-9_]{0,62}$ ]] \
+        || die "$service's database name or role ('$identity') is not a plain lowercase identifier; nothing was changed."
+    scratch="${db}_restore"
+    local rollout_services current state candidate redis extra=''
+    redis="$(conf_get "$project" "$component" redis)"
+    # A component made before redis= existed (not yet applied): its Redis by name.
+    if [ -z "$redis" ] && grep -qxF -- "$component-redis" <<<"$(compose "$project" --profile '*' config --services)"; then
+        redis="$component-redis"
+    fi
+    # Every long-running service of the component (its rollout= and any worker an
+    # operator added), but its database and Redis, which stay up for the swap and
+    # the flush.
+    rollout_services="$( { conf_get "$project" "$component" rollout | tr ' ' '\n'; echo
+        compose "$project" config --format json | jq -r --arg c "$component" --arg db "$service" --arg r "$redis" \
+            '.services | to_entries[] | select((.key == $c or (.key | startswith($c + "-"))) and ((.value.profiles // []) | length) == 0 and .key != $db and .key != $r) | .key'
+    } | sed '/^$/d' | sort -u | tr '\n' ' ')"
+    # The ones rollout does not start again: started again by hand below.
+    local svc
+    for svc in $rollout_services; do
+        [[ " $(conf_get "$project" "$component" rollout) " == *" $svc "* ]] || extra+="$svc "
+    done
     current="$(images_file "$project")"
     # The state the restore will record, built while nothing has changed yet.
     state="$(state_dir "$project")"
@@ -1524,56 +2394,109 @@ cmd_restore() {
     other_releases "$current" "$cu" > "$candidate"
     printf '%s\n' "$lines" >> "$candidate"
 
-    # Stopped before the safety dump, so no write lands after it and is lost.
+    # Stopped before the safety dump, so no write lands after it and is lost: every
+    # container of every service, each copy of the served one included.
     # shellcheck disable=SC2086 # a list of service names
     compose "$project" stop $rollout_services || die "could not stop $rollout_services; nothing was changed."
 
     # Any failure until the swap leaves the data as it was: bring the services back.
     abandon() {
-        psql_admin -c 'DROP DATABASE IF EXISTS app_restore WITH (FORCE)' >/dev/null 2>&1 || true
+        psql_admin -c "DROP DATABASE IF EXISTS \"$scratch\" WITH (FORCE)" >/dev/null 2>&1 || true
         rollout "$project" "$component" "$current" || log "the services did not come back; check them."
+        # shellcheck disable=SC2086 # a list of service names
+        [ -z "$extra" ] || compose "$project" up -d --no-deps $extra || log "could not start $extra again; start them by hand."
         die "$1; the database is unchanged."
     }
     backup_component "$project" "$component" prerestore "$dump" || abandon "the safety dump failed"
-    psql_admin -c 'DROP DATABASE IF EXISTS app_restore WITH (FORCE)' >/dev/null || abandon "could not prepare the restore"
-    psql_admin -v db=app_restore < "$KATAP_ROOT/lib/app-database.sql" >/dev/null || abandon "could not create the restore database"
-    compose "$project" exec -T "$service" pg_restore -U postgres -d app_restore --single-transaction --exit-on-error <&6 \
+    psql_admin -c "DROP DATABASE IF EXISTS \"$scratch\" WITH (FORCE)" >/dev/null || abandon "could not prepare the restore"
+    psql_admin -v db="$scratch" -v owner="$owner" < "$KATAP_ROOT/lib/app-database.sql" >/dev/null || abandon "could not create the restore database"
+    # Owned by the role this database has, whatever role the dump was taken under
+    # (a dump from before a rename restores all the same).
+    compose "$project" exec -T "$service" pg_restore -U postgres -d "$scratch" --no-owner --role="$owner" --single-transaction --exit-on-error <&6 \
         || abandon "the restore failed"
     # Until the old database is dropped, a failure leaves the data as it was.
-    psql_admin -c 'DROP DATABASE app WITH (FORCE)' >/dev/null || abandon "could not drop the database to replace it"
+    psql_admin -c "DROP DATABASE \"$db\" WITH (FORCE)" >/dev/null || abandon "could not drop the database to replace it"
 
     # From here the data is the dump's, so the state records the dump's release, and
     # the history the restore, whatever happens next: what a rollback may go back to
     # is then cut as the restore requires.
     mv "$candidate" "$current"
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) restore $component $(tr '\n' ' ' <<<"$lines")from $(basename "$dump")" >> "$state/history"
-    psql_admin -c 'ALTER DATABASE app_restore RENAME TO app' >/dev/null \
-        || die "the restored data is in database app_restore, and renaming it to app failed; $rollout_services are stopped. Rename it by hand (as postgres: ALTER DATABASE app_restore RENAME TO app), then start the release it holds: katap rollback $project $component $(sed -E "s/^IMAGE_${cu}_MIGRATE=/migrate=/; s/^IMAGE_${cu}=//" <<<"$lines" | tr '\n' ' ')"
+    psql_admin -c "ALTER DATABASE \"$scratch\" RENAME TO \"$db\"" >/dev/null \
+        || die "the restored data is in database $scratch, and renaming it to $db failed; $rollout_services are stopped. Rename it by hand (as postgres: ALTER DATABASE $scratch RENAME TO $db), then start the release it holds: katap rollback $project $component $(sed -E "s/^IMAGE_${cu}_MIGRATE=/migrate=/; s/^IMAGE_${cu}=//" <<<"$lines" | tr '\n' ' ')"
 
     # Queued jobs and cached state (permissions, sessions) describe the data that was
     # just replaced. Cleared before anything starts, so no worker runs a job for a row
     # that no longer exists.
-    if grep -qxF -- "$component-redis" <<<"$(compose "$project" --profile '*' config --services)"; then
-        compose "$project" exec -T "$component-redis" redis-cli FLUSHALL >/dev/null \
-            || log "WARNING: could not clear $component-redis; clear queued jobs and caches by hand."
+    if [ -n "$redis" ]; then
+        if grep -qxF -- "$redis" <<<"$(compose "$project" --profile '*' config --services)"; then
+            compose "$project" exec -T "$redis" redis-cli FLUSHALL >/dev/null \
+                || log "WARNING: could not clear $redis; clear queued jobs and caches by hand."
+        else
+            log "WARNING: redis=$redis in $(conf_file "$project" "$component") is not a service; clear queued jobs and caches by hand."
+        fi
     fi
 
     rollout "$project" "$component" "$current" \
         || die "the data is restored, but its release did not become healthy; check the services."
+    # shellcheck disable=SC2086 # a list of service names
+    [ -z "$extra" ] || compose "$project" up -d --no-deps $extra \
+        || die "the data is restored and its release serves, but $extra did not start again; start them by hand."
     log "restored '$project/$component' from $(basename "$dump"), with the release that wrote it."
 }
 
 # --- apply ----------------------------------------------------------------------
 
-# Whether <site.caddy> has a site block for <domain>: the name in a block's
-# address list, not inside a directive.
-site_serves() {
-    [ -f "$1" ] && grep -qE "^([^[:space:]#{][^{]*[ ,])?([a-z]+://)?${2//./\\.}(:[0-9]+)?([ ,]|\{|$)" "$1"
+# The .conf keys katap.json owns. apply writes them; every other key, the compose
+# file, the site extras and the secrets stay the operator's after the first apply.
+JSON_KEYS=(image image_migrate environment domains redirect cloud_metadata)
+# A service's .conf keys, all of them from katap.json too (service_wanted).
+SERVICE_KEYS=(port health smoke_service smoke_path smoke_body migrate predeploy rollout backup redis server_caller frontend trusted_proxies_env cloudflare_env db_name db_user)
+# A preset's traits, which its template's .conf states and apply keeps in every
+# component of that type (one made before a trait existed gets it too).
+TRAIT_KEYS=(server_caller frontend redis)
+# The .conf keys katap.json (or, for a preset's traits, its type) owns for a
+# component of <type>.
+owned_keys() {
+    printf '%s\n' "${JSON_KEYS[@]}"
+    if [ "$1" = service ]; then printf '%s\n' "${SERVICE_KEYS[@]}"; else printf '%s\n' "${TRAIT_KEYS[@]}"; fi
 }
 
-# The .conf keys katap.json owns. apply writes them; every other key, the compose
-# file, site.caddy and the secrets stay the operator's after the first apply.
-JSON_KEYS=(image image_migrate environment domains)
+# WANTED[<id>/<key>] for a service's own keys, from its katap.json entry (base64
+# JSON). A command (health, migrate) is kept as base64 JSON: a .conf value is one
+# line of one word.
+service_wanted() {
+    local id="$1" json c
+    json="$(base64 -d <<<"$2")"
+    c="${id#*/}"
+    WANTED[$id/port]="$(jq -r '.port' <<<"$json")"
+    WANTED[$id/health]="$(jq -c '.health' <<<"$json" | base64 -w0)"
+    WANTED[$id/smoke_path]="$(jq -r '.smoke.path // (if .health.path then .health.path else "" end)' <<<"$json")"
+    WANTED[$id/smoke_body]="$(jq -r '.smoke.body // ""' <<<"$json")"
+    WANTED[$id/smoke_service]=''
+    [ -z "${WANTED[$id/smoke_path]}" ] || WANTED[$id/smoke_service]="$c"
+    WANTED[$id/migrate]=''
+    WANTED[$id/predeploy]=''
+    if jq -e '.migrate' <<<"$json" >/dev/null; then
+        WANTED[$id/migrate]="$(jq -c '.migrate' <<<"$json" | base64 -w0)"
+        WANTED[$id/predeploy]="$c-migrate"
+    fi
+    WANTED[$id/rollout]="$c"
+    WANTED[$id/backup]=''
+    WANTED[$id/db_name]=''
+    WANTED[$id/db_user]=''
+    if jq -e '.postgres' <<<"$json" >/dev/null; then
+        WANTED[$id/backup]="$c-db"
+        WANTED[$id/db_name]="$(jq -r 'if .postgres == true then "app" else .postgres.name // "app" end' <<<"$json")"
+        WANTED[$id/db_user]="$(jq -r 'if .postgres == true then "app" else .postgres.user // "app" end' <<<"$json")"
+    fi
+    WANTED[$id/redis]=''
+    ! jq -e '.redis == true' <<<"$json" >/dev/null || WANTED[$id/redis]="$c-redis"
+    WANTED[$id/server_caller]="$(jq -r '.serverCaller // false' <<<"$json")"
+    WANTED[$id/frontend]="$(jq -r '.frontend // false' <<<"$json")"
+    WANTED[$id/trusted_proxies_env]="$(jq -r '.trustedProxiesEnv // ""' <<<"$json")"
+    WANTED[$id/cloudflare_env]="$(jq -r '.cloudflareEnv // ""' <<<"$json")"
+}
 
 # Reads $KATAP_PROJECTS_FILE (or the file given) into WANTED[<project>/<component>/<key>] (type and the
 # JSON_KEYS), WANTED_LIST (<project>/<component>, in file order) and WANTED_HOST.
@@ -1590,10 +2513,32 @@ load_projects_file() {
     [ -f "$file" ] || die "no $file; write it first (docs/projects-file.md)."
     rows="$(jq -r '
         def fail($m): "error\u001f\($m)";
-        def allowed: ["type", "repo", "domains", "environment", "image"];
+        def allowed: ["type", "repo", "domains", "redirect", "environment", "image", "cloudMetadata"];
+        def service_keys: ["port", "health", "smoke", "migrate", "postgres", "redis", "trustedProxiesEnv", "cloudflareEnv", "serverCaller", "frontend"];
+        def ident: type == "string" and test("^[a-z_][a-z0-9_]{0,50}$");
+        def envkey: type == "string" and test("^[A-Z][A-Z0-9_]*$");
+        def urlpath: type == "string" and test("^/[^[:space:]]*$");
+        def words: type == "array" and length > 0 and all(.[]; type == "string" and length > 0);
+        # What is wrong with a service component'"'"'s own keys, or nothing.
+        def service_problem:
+            if (.port | type) != "number" or .port != (.port | floor) or .port < 1 or .port > 65535 then "port must be a whole number from 1 to 65535"
+            elif (.health | type) != "object" or ((.health | keys) != ["path"] and (.health | keys) != ["command"]) then "health must be {\"path\": \"/…\"} or {\"command\": [\"…\"]}"
+            elif (.health | has("path")) and (.health.path | urlpath | not) then "health.path must start with /"
+            elif (.health | has("command")) and (.health.command | words | not) then "health.command must be a list of words"
+            elif has("smoke") and ((.smoke | type) != "object" or ((.smoke | keys) - ["path", "body"] | length) > 0 or (.smoke.path | urlpath | not) or ((.smoke.body // "") | type) != "string") then "smoke must be {\"path\": \"/…\"} with an optional \"body\""
+            elif has("migrate") and (.migrate | words | not) then "migrate must be a list of words (the command and its arguments)"
+            elif has("postgres") and .postgres != true and ((.postgres | type) != "object" or ((.postgres | keys) - ["name", "user"] | length) > 0 or ((.postgres.name // "app") | ident | not) or ((.postgres.user // "app") | ident | not)) then "postgres must be true or {\"name\", \"user\"}, each a lowercase identifier"
+            elif has("redis") and (.redis | type) != "boolean" then "redis must be true or false"
+            elif has("trustedProxiesEnv") and (.trustedProxiesEnv | envkey | not) then "trustedProxiesEnv must be an environment variable name"
+            elif has("cloudflareEnv") and (.cloudflareEnv | envkey | not) then "cloudflareEnv must be an environment variable name"
+            elif ([.trustedProxiesEnv, .cloudflareEnv] | map(select(. != null)) | any(. == "DATABASE_URL" or . == "REDIS_URL")) or (.trustedProxiesEnv != null and .trustedProxiesEnv == .cloudflareEnv) then "trustedProxiesEnv and cloudflareEnv must name keys of their own (not DATABASE_URL, REDIS_URL or each other)"
+            elif has("serverCaller") and (.serverCaller | type) != "boolean" then "serverCaller must be true or false"
+            elif has("frontend") and (.frontend | type) != "boolean" then "frontend must be true or false"
+            else empty end;
         if type != "object" then fail("the file must be one JSON object")
         elif ((keys - ["host", "projects"]) | length) > 0 then fail("unknown key(s) \((keys - ["host", "projects"]) | join(", ")); expected host and projects")
-        elif ([.. | strings, (objects | keys[]) | select(test("[[:space:][:cntrl:]]"))] | length) > 0 then fail("a name or value contains whitespace or a control character")
+        elif ([.. | strings, (objects | keys[]) | select(test("[[:cntrl:]]"))] | length) > 0 then fail("a name or value contains a control character")
+        elif ([paths(strings) as $p | select(($p | length == 5 and $p[0] == "projects" and $p[3] == "migrate") or ($p | length == 6 and $p[0] == "projects" and $p[3] == "health" and $p[4] == "command") | not) | getpath($p) | select(test("[[:space:]]"))] + [.. | objects | keys[] | select(test("[[:space:]]"))] | length) > 0 then fail("a name or value contains whitespace (only the words of migrate and health.command may)")
         elif ((.host // "") | type) != "string" then fail("host must be a string")
         elif ((.projects // {}) | type) != "object" then fail("projects must be an object of projects")
         else
@@ -1603,21 +2548,27 @@ load_projects_file() {
                 else .value | to_entries[] | .key as $c | .value as $v |
                     if ($v | type) != "object" then fail("\($p)/\($c) must be an object")
                     elif ($v | has("provenance")) then fail("\($p)/\($c): provenance is no longer a setting (Katap v2 checks no attestations); remove it")
-                    elif ((($v | keys) - allowed) | length) > 0 then fail("\($p)/\($c): unknown key(s) \((($v | keys) - allowed) | join(", "))")
+                    elif ((($v | keys) - allowed - service_keys) | length) > 0 then fail("\($p)/\($c): unknown key(s) \((($v | keys) - allowed - service_keys) | join(", "))")
+                    elif $v.type != "service" and (($v | keys) - allowed | length) > 0 then fail("\($p)/\($c): \((($v | keys) - allowed) | join(", ")) belong(s) to a service; a \($v.type) has its own (docs/presets.md)")
+                    elif $v.type == "service" and ([$v | service_problem] | length) > 0 then fail("\($p)/\($c): \([$v | service_problem][0])")
                     elif ([$v.type, $v.repo] | any(type != "string")) then fail("\($p)/\($c): type and repo are required")
                     elif ([$v.environment, $v.image] | any(. != null and type != "string")) then fail("\($p)/\($c): environment and image are strings")
                     elif (($v.domains // []) | (type != "array") or any(.[]; type != "string")) then fail("\($p)/\($c): domains must be a list of names")
                     elif ([($v.domains // [])[] | select(test($domain_re) | not)] | length) > 0 then fail("\($p)/\($c): invalid domain '"'"'\([($v.domains // [])[] | select(test($domain_re) | not)][0])'"'"'")
-                    else ["component", $p, $c, $v.type, $v.repo, ($v.image // ""), ($v.environment // "production"), (($v.domains // []) | join(" "))] | join("\u001f")
+                    elif (($v.redirect // []) | (type != "array") or any(.[]; type != "string")) then fail("\($p)/\($c): redirect must be a list of names")
+                    elif ($v | has("cloudMetadata")) and ($v.cloudMetadata | type) != "boolean" then fail("\($p)/\($c): cloudMetadata must be true or false")
+                    elif (($v.redirect // []) | length) > 0 and (($v.domains // []) | length) == 0 then fail("\($p)/\($c): redirect needs domains: its names redirect to the first one")
+                    else ["component", $p, $c, $v.type, $v.repo, ($v.image // ""), ($v.environment // "production"), (($v.domains // []) | join(" ")), (($v.redirect // []) | join(" ")), ($v.cloudMetadata // false | tostring),
+                        (if $v.type == "service" then ($v | with_entries(select(.key as $k | service_keys | index($k))) | tojson | @base64) else "" end)] | join("\u001f")
                     end
                 end)
         end' --arg domain_re "$DOMAIN_RE" "$file" 2>&1)" || die "$file is not valid JSON: $rows"
 
-    local kind project component type repo image environment domains d id list
+    local kind project component type repo image environment domains redirect cloud service d id list
     declare -A owner=() binding=()
     # The unit separator, not a tab: empty fields (no image, no domains) must not
     # collapse into each other, as runs of whitespace separators do.
-    while IFS=$'\x1f' read -r kind project component type repo image environment domains; do
+    while IFS=$'\x1f' read -r kind project component type repo image environment domains redirect cloud service; do
         case "$kind" in
             error) die "$file: $project" ;;
             host)
@@ -1628,6 +2579,7 @@ load_projects_file() {
         esac
         id="$project/$component"
         [[ "$project" =~ $PROJECT_RE ]] || die "$file: invalid project name '$project' (expected ${PROJECT_RE})."
+        [[ "$project" != katap-* ]] || die "$file: invalid project name '$project': names starting katap- are Katap's own."
         [[ "$component" =~ $COMPONENT_RE ]] || die "$file: $project: invalid component name '$component' (expected ${COMPONENT_RE})."
         if ! [[ "$type" =~ ^[a-z][a-z0-9-]*$ ]] || [ ! -f "$KATAP_ROOT/templates/$type.yml" ] || [ ! -f "$KATAP_ROOT/templates/$type.conf" ]; then
             local known=() template
@@ -1640,7 +2592,7 @@ load_projects_file() {
         case "$environment" in production|staging) ;; *) die "$file: $id: environment must be production or staging." ;; esac
         # Split without globbing: a pattern such as *.example.com must reach the
         # check, not expand to nothing (nullglob) and skip it.
-        read -ra list <<<"$domains"
+        read -ra list <<<"$domains $redirect"
         for d in "${list[@]}"; do
             [[ "$d" =~ $DOMAIN_RE ]] || die "$file: $id: invalid domain '$d'."
             [ -z "${owner[$d]+set}" ] || die "$file: $d is claimed by both ${owner[$d]} and $id."
@@ -1662,25 +2614,31 @@ load_projects_file() {
         ! grep -q '^image_migrate=' "$KATAP_ROOT/templates/$type.conf" || WANTED[$id/image_migrate]="$image-migrate"
         WANTED[$id/environment]="$environment"
         WANTED[$id/domains]="$domains"
+        WANTED[$id/redirect]="$redirect"
+        WANTED[$id/cloud_metadata]="$cloud"
+        if [ "$type" = service ]; then
+            service_wanted "$id" "$service"
+        else
+            local trait
+            for trait in "${TRAIT_KEYS[@]}"; do
+                WANTED[$id/$trait]="$(file_get "$KATAP_ROOT/templates/$type.conf" "$trait" | sed "s/__C__/$component/g")"
+            done
+        fi
     done <<<"$rows"
 
-    # A domain another component serves now, by its .conf or by a block in a
-    # site.caddy, is still served after this apply: site.caddy is never rewritten,
-    # and two site blocks for one name stop the edge. Moving a domain takes two
-    # applies, with site.caddy edited in between.
+    # A name a component the file does not list still serves (one made by hand)
+    # stays served after this apply, and two site blocks for one name stop the
+    # edge. A name moving between listed components moves in one apply: every
+    # site is generated from the .conf files apply has just written.
     local p c
     for p in $(all_projects); do
         for c in $(components_of "$p"); do
-            read -ra list <<<"$(conf_get "$p" "$c" domains)"
+            [ -z "${WANTED[$p/$c/type]+set}" ] || continue
+            read -ra list <<<"$(conf_get "$p" "$c" domains) $(conf_get "$p" "$c" redirect)"
             for d in "${list[@]}"; do
-                [ -z "${owner[$d]+set}" ] || [ "${owner[$d]}" = "$p/$c" ] \
-                    || die "$file: ${owner[$d]} claims $d, which $p/$c still serves; remove it from $p/$c (and its site.caddy block) first."
+                [ -z "${owner[$d]+set}" ] \
+                    || die "$file: ${owner[$d]} claims $d, which $p/$c (not in this file) still serves; remove it from $(conf_file "$p" "$c") first."
             done
-        done
-        for d in "${!owner[@]}"; do
-            [ -f "$(conf_file "${owner[$d]%%/*}" "${owner[$d]#*/}")" ] && [ "${owner[$d]%%/*}" = "$p" ] && continue
-            ! site_serves "$(project_dir "$p")/site.caddy" "$d" \
-                || die "$file: ${owner[$d]} claims $d, which $(project_dir "$p")/site.caddy already serves; remove that block first."
         done
     done
     WANTED_LOADED=true
@@ -1736,7 +2694,7 @@ cmd_apply() {
             continue
         fi
         pairs=()
-        for key in "${JSON_KEYS[@]}"; do
+        for key in $(owned_keys "${WANTED[$id/type]}"); do
             [ "$(conf_get "$project" "$component" "$key")" = "${WANTED[$id/$key]}" ] || pairs+=("$key")
         done
         ! grep -qE '^(source_repo|provenance)=' "$(conf_file "$project" "$component")" 2>/dev/null \
@@ -1770,16 +2728,33 @@ cmd_apply() {
             component="${id#*/}"
             if [ ! -f "$(conf_file "$project" "$component")" ]; then
                 [ ! -e "$(project_dir "$project")/$component.yml" ] \
-                    || die "$id is half-created ($(project_dir "$project")/$component.yml without its .conf); remove that file and any '# $component' block in site.caddy, then run apply again."
+                    || die "$id is half-created ($(project_dir "$project")/$component.yml without its .conf); remove that file (and $component.caddy beside it), then run apply again."
                 read -ra list <<<"${WANTED[$id/domains]}"
                 cmd_add "$project" "${WANTED[$id/type]}" "$component" "${list[@]}" >/dev/null
                 new_component[$id]=1
                 created+=("$id (${WANTED[$id/type]})")
             fi
-            local before
+            local before db_file
             before="$(conf_get "$project" "$component" domains)"
+            # A database is created once, under the name and role it was made with:
+            # renaming it in katap.json would point the application, backup and
+            # restore at a database that does not exist.
+            db_file="$(secrets_dir "$project")/$component.db.env"
+            if [ "${WANTED[$id/type]}" = service ] && [ -f "$(secrets_dir "$project")/$component.env" ]; then
+                local had_db=false had_redis=false
+                ! grep -q '^APP_DB_NAME=' "$db_file" 2>/dev/null || had_db=true
+                ! grep -q '^REDIS_PASSWORD=' "$(secrets_dir "$project")/$component.redis.env" 2>/dev/null || had_redis=true
+                if [ "$had_db" != "$([ -n "${WANTED[$id/db_name]}" ] && echo true || echo false)" ] \
+                    || [ "$had_redis" != "$([ -n "${WANTED[$id/redis]}" ] && echo true || echo false)" ]; then
+                    die "$id: katap.json adds or removes its PostgreSQL or Redis, and its settings were made without (or with) them; apply never adds or drops an add-on of a service that has settings (docs/projects-file.md, \"A service of your own\")."
+                fi
+            fi
+            if [ "${WANTED[$id/type]}" = service ] && [ -s "$db_file" ] && grep -q '^APP_DB_NAME=' "$db_file" \
+                && { [ "$(file_get "$db_file" APP_DB_NAME)" != "${WANTED[$id/db_name]}" ] || [ "$(file_get "$db_file" APP_DB_USER)" != "${WANTED[$id/db_user]}" ]; }; then
+                die "$id: its database is $(file_get "$db_file" APP_DB_NAME), owned by $(file_get "$db_file" APP_DB_USER), since it was first made; katap.json says ${WANTED[$id/db_name]}/${WANTED[$id/db_user]}. A database is never renamed by apply; put the names back (docs/operations.md)."
+            fi
             pairs=()
-            for key in "${JSON_KEYS[@]}"; do
+            for key in $(owned_keys "${WANTED[$id/type]}"); do
                 [ "$(conf_get "$project" "$component" "$key")" = "${WANTED[$id/$key]}" ] || pairs+=("$key=${WANTED[$id/$key]}")
             done
             if [ "${#pairs[@]}" -gt 0 ]; then
@@ -1799,9 +2774,18 @@ cmd_apply() {
                 updated+=("$id: removed v1's source_repo and provenance")
             fi
             if [ -z "${new_component[$id]+set}" ] && [ "$before" != "${WANTED[$id/domains]}" ]; then
-                drift+=("$id: its domains changed; edit $(project_dir "$project")/site.caddy to match, then run 'katap edge reload'. Values generated from the old domain (APP_URL, API_BASE_URL) stay as they are in $(secrets_dir "$project")/$component.env.")
+                drift+=("$id: its domains changed (its site follows). Values generated from the old domain (APP_URL, API_BASE_URL) stay as they are in $(secrets_dir "$project")/$component.env.")
             fi
         done
+        # A service's generated compose file, from the .conf just written.
+        for id in "${WANTED_LIST[@]}"; do
+            [ "${id%%/*}" = "$project" ] && [ "${WANTED[$id/type]}" = service ] || continue
+            render_service_compose "$project" "${id#*/}"
+        done
+        # The project's network and its server-side callers' fixed addresses, before
+        # the secrets: an API's trusted addresses are made from them.
+        ensure_network_allocated "$project"
+        ensure_project_network "$project"
         for id in "${WANTED_LIST[@]}"; do
             [ "${id%%/*}" = "$project" ] || continue
             component="${id#*/}"
@@ -1819,18 +2803,24 @@ cmd_apply() {
                 umask "$umask_before"
             fi
         done
+        # Every component of the project, listed in katap.json or not: one added
+        # after an API changes what that API trusts.
+        for component in $(components_of "$project"); do
+            recompute_live "$project" "$component"
+        done
         exec 9>&-
     done
 
     # Every time, not only when something was created: a run that stopped after
     # writing a site block must not leave it unloaded once the next run has
     # nothing left to create. A no-op while the edge is down; validated first.
-    edge_reload || die "the edge rejected the sites; the previous configuration keeps serving. Fix site.caddy and run 'katap edge reload'."
+    edge_reload || die "the edge rejected the sites; the previous configuration keeps serving. Fix the site extras (<component>.caddy) and run 'katap edge reload'."
     # From now on katap.json is this host's list of what deploys, even once it
     # lists nothing (see release).
     mkdir -p "$KATAP_SRV/state"
     : > "$KATAP_APPLIED"
     apply_report
+    report_live_changed
 }
 
 # What is left for the operator after apply: the A records, the values only they
@@ -1841,13 +2831,21 @@ apply_report() {
     [ "${#created[@]}" -eq 0 ] || { echo "Created:"; printf '  %s\n' "${created[@]}"; }
     [ "${#updated[@]}" -eq 0 ] || { echo "Updated in .conf:"; printf '  %s\n' "${updated[@]}"; }
 
-    echo "DNS (an A record each, no AAAA: the edge is IPv4 only):"
-    for id in "${WANTED_LIST[@]}"; do
-        read -ra list <<<"${WANTED[$id/domains]}"
-        for d in "${list[@]}"; do
-            printf '  %-40s A  %s\n' "$d" "${WANTED_HOST:-<set host in $KATAP_PROJECTS_FILE>}"
+    if [ "$(edge_get TLS_MODE)" = cloudflare ]; then
+        echo "Cloudflare Tunnel: a Public Hostname each, Service HTTP, URL $(edge_get CADDY_IP):80:"
+        for id in "${WANTED_LIST[@]}"; do
+            read -ra list <<<"${WANTED[$id/domains]} ${WANTED[$id/redirect]}"
+            for d in "${list[@]}"; do printf '  %s\n' "$d"; done
         done
-    done
+    else
+        echo "DNS (an A record each, no AAAA: the edge is IPv4 only):"
+        for id in "${WANTED_LIST[@]}"; do
+            read -ra list <<<"${WANTED[$id/domains]} ${WANTED[$id/redirect]}"
+            for d in "${list[@]}"; do
+                printf '  %-40s A  %s\n' "$d" "${WANTED_HOST:-<set host in $KATAP_PROJECTS_FILE>}"
+            done
+        done
+    fi
 
     local todo=()
     for id in "${WANTED_LIST[@]}"; do
@@ -1857,7 +2855,7 @@ apply_report() {
         [ -z "$missing" ] || todo+=("$(secrets_dir "$project")/$component.env: $missing")
         # A value derived from the frontend when the secrets were made, which the
         # project's frontend no longer gives: reported, never rewritten.
-        spec="$KATAP_ROOT/templates/${WANTED[$id/type]}.env.spec"
+        spec="$(spec_of "$project" "$component")"
         while IFS='=' read -r key generator; do
             case "$generator" in frontend:url|frontend:origins) ;; *) continue ;; esac
             want="$(frontend_of "$project" "$component" "${generator#frontend:}")"
@@ -1903,7 +2901,7 @@ cmd_env() {
     if [ -n "$missing" ]; then
         echo "Still empty (deploys are refused until they are set): $missing"
     else
-        echo "Every required value is set. A change reaches the running application on its next deploy."
+        echo "Every required value is set. A change reaches the running application on its next deploy, or now with: katap redeploy $1 $2"
     fi
 }
 
@@ -2065,45 +3063,25 @@ EOF
     # A request's form never changes within a major version (docs/updating.md), so
     # the workflow's pin need not match this server's release, from v2.0.3: the
     # first to carry GitHub's current job token.
-    [ -z "$tag" ] || echo "This server runs Katap $tag; the workflow's jaylordibe/katap pin may be any ${tag%%.*} release from v2.0.3."
+    [ -z "$tag" ] || echo "This server runs Katap $tag; the workflow's jaylordibe/katap pin may be any release from v2.0.3 (the request it sends has not changed since)."
+}
+
+# Removes <component>'s site extras when they are still as its type seeded them;
+# edited ones are left in place, with a note, rather than discarded.
+remove_include() {
+    local project="$1" component="$2" file
+    file="$(include_file "$project" "$component")"
+    [ -f "$file" ] || return 0
+    if [ "$(cat "$file")" = "$(include_seed "$(conf_get "$project" "$component" type)" "$component")" ]; then
+        rm -f -- "$file"
+    else
+        echo "Note: $file was edited; it is left in place for you to remove."
+    fi
 }
 
 # Removes components that were never deployed: a typo in katap.json, or one
 # created by mistake. Anything that ever served, or holds data, is refused:
 # removing those is deliberate work for a person, never for this command.
-# Removes <component>'s site block from <site> when it is exactly the block apply
-# wrote; a block edited since is left in place, with a note, rather than guessed at.
-remove_site_block() {
-    local project="$1" component="$2" site="$3" type domains port block content
-    [ -f "$site" ] || return 0
-    type="$(conf_get "$project" "$component" type)"
-    domains="$(conf_get "$project" "$component" domains)"
-    if [ -z "$domains" ] || [ ! -f "$KATAP_ROOT/templates/$type.site" ]; then
-        ! grep -q "^# $component (" "$site" || echo "Note: $site still has a block for $project/$component; remove it by hand."
-        return 0
-    fi
-    port="$(file_get "$KATAP_ROOT/templates/$type.conf" port)"
-    domains="${domains// /, }"
-    block="$(sed -e "s/__C__/$component/g" -e "s/__DOMAINS__/$domains/" \
-        -e "s/__UPSTREAM__/$project-$component:$port/" "$KATAP_ROOT/templates/$type.site")"
-    content="$(cat "$site")"
-    if [[ "$content" == *"$block"* ]]; then
-        content="${content/"$block"/}"
-        # Drop the blank lines the removal leaves at either end.
-        content="$(printf '%s\n' "$content" | sed -e '/./,$!d' | tac | sed -e '/./,$!d' | tac)"
-        # Written beside it and renamed over it: the edge reads this file, and a
-        # failed write must not leave the other components' blocks truncated.
-        local tmp
-        tmp="$(mktemp "$site.XXXXXX")"
-        CLEANUP+=("$tmp")
-        printf '%s' "$content${content:+$'\n'}" > "$tmp"
-        chmod --reference="$site" "$tmp"
-        mv "$tmp" "$site"
-    else
-        echo "Note: $project/$component's block in $site was edited after apply wrote it; remove it by hand."
-    fi
-}
-
 cmd_remove() {
     local args=() confirm=''
     while [ "$#" -gt 0 ]; do
@@ -2182,12 +3160,13 @@ cmd_remove() {
         done
     fi
 
-    local dir secrets site
+    local dir secrets
     dir="$(project_dir "$project")"
     secrets="$(secrets_dir "$project")"
-    site="$dir/site.caddy"
     for component in "${components[@]}"; do
-        remove_site_block "$project" "$component" "$site"
+        # A project left empty is removed whole below.
+        [ -z "$left" ] || remove_include "$project" "$component"
+        rm -f -- "$(state_dir "$project")/generated/${component:?}.yml"
         rm -f -- "${dir:?}/${component:?}.yml" "${dir:?}/${component:?}.conf" \
             "${secrets:?}/${component:?}.env" "${secrets:?}/${component:?}.db.env" "${secrets:?}/${component:?}.redis.env"
         rm -rf -- "${secrets:?}/${component:?}-db-tls"
@@ -2202,8 +3181,11 @@ cmd_remove() {
         rm -rf -- "${KATAP_PROJECTS:?}/${project:?}" "${KATAP_SRV:?}/secrets/${project:?}" \
             "${KATAP_SRV:?}/state/${project:?}" "${KATAP_SRV:?}/state/.dispatch/${project:?}"
         rmdir "${KATAP_SRV:?}/backups/${project:?}" 2>/dev/null || true
+        remove_project_network "$project"
         log "removed project $project."
     fi
+    # A removed component's fixed addresses stay recorded, so no later component
+    # is given an address an API may still trust.
     exec 9>&-
     edge_reload || die "the edge rejected the remaining sites; the previous configuration keeps serving."
 }
@@ -2422,6 +3404,7 @@ main() {
         edge) cmd_edge "$@" ;;
         deploy) cmd_deploy "$@" ;;
         rollback) cmd_rollback "$@" ;;
+        redeploy) cmd_redeploy "$@" ;;
         run) cmd_run "$@" ;;
         cron) cmd_cron "$@" ;;
         backup) cmd_backup "$@" ;;

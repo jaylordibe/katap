@@ -63,12 +63,14 @@ and UID differ from the OS Login accounts. The `deploy` user is such a local
 account, so deploys keep working. With OS Login on, metadata SSH keys are ignored.
 See [About OS Login](https://docs.cloud.google.com/compute/docs/oslogin).
 
-One part of Katap has a limit under OS Login: **`install.sh --harden-ssh`**
-refuses unless an `authorized_keys` *file* exists for the sudo user or for root.
-OS Login supplies keys without such a file, so with an OS Login account the check
-refuses unless root has one. Hardening also turns off keyboard-interactive login,
-which two-step verification prompts may rely on (**unverified**: test it before
-relying on it). Skip `--harden-ssh` and use OS Login's own controls instead.
+One part of Katap behaves differently under OS Login: **SSH hardening**, which
+provisioning applies by default, only once an `authorized_keys` *file* exists for
+the sudo user or for root. OS Login supplies keys without such a file, so with an
+OS Login account provisioning leaves `sshd` as it is and says so, unless root has
+one. Hardening also turns off keyboard-interactive login, which two-step
+verification prompts may rely on (**unverified**: test it before relying on it).
+With OS Login, pass `--no-harden-ssh` to the installer and use OS Login's own
+controls instead.
 
 **Permissions for the human administrator.** These are IAM roles granted to *your*
 Google account, not to the VM (see
@@ -87,6 +89,14 @@ login.
 Katap calls no Google Cloud API, so the VM needs no service account permissions for
 Katap itself.
 
+**Containers cannot use the VM's service account** unless their component asks:
+Katap blocks every container's access to the metadata server
+([Cloud metadata](reference.md#cloud-metadata)). An application that uses
+Application Default Credentials, such as an API reaching Cloud Storage with the
+VM's service account, needs `"cloudMetadata": true` in `katap.json`. It then holds
+whatever that service account may do, so give the service account only what that
+application needs.
+
 On Compute Engine, a VM's **access scopes** only set a ceiling. The attached service
 account's **IAM roles** grant the actual permissions, and both must allow an
 action (see
@@ -103,8 +113,10 @@ A Cloud Storage bucket receives Katap's dumps only after you connect it to rclon
 as [What a backup covers](operations.md#what-a-backup-covers) describes:
 
 1. Install rclone.
-2. Configure a remote for the `deploy` user with credentials that can write to the bucket: the VM's service account (with a storage role on the bucket, and a scope that allows Cloud Storage) or a key of your own. See [rclone's Google Cloud Storage docs](https://rclone.org/googlecloudstorage/).
-3. Wrap it in a `crypt` remote.
-4. Set `KATAP_RCLONE_REMOTE`.
+2. Make a **dedicated service account for the backups**, rather than using the VM's own: the VM's service account serves every process on the host and any component with `"cloudMetadata": true`. Grant it, on the backup bucket only, `roles/storage.objectCreator` (create objects, never delete or overwrite them) and `roles/storage.objectViewer` (rclone reads and lists the destination before copying; **unverified** with these two roles alone, so check with step 6 of [Off-server copies](operations.md#off-server-copies-with-rclone)). Create a key for it, and keep the key file where only `deploy` can read it.
+3. Give the bucket a **retention policy or Object Versioning**, so no credential can destroy the copies before their time.
+4. Configure a remote for the `deploy` user with that key file (`service_account_file`). See [rclone's Google Cloud Storage docs](https://rclone.org/googlecloudstorage/).
+5. Wrap it in a `crypt` remote.
+6. Set `KATAP_RCLONE_REMOTE`.
 
 Creating the bucket alone connects nothing.

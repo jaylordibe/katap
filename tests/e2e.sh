@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 #
-# End-to-end: a real deploy on the local Docker daemon. Sourced by tests/run.sh
-# (E2E=1), which provides the harness (check, refuses, ok, not_ok, new_katap, katap, ...).
+# End-to-end: the laravel-api starter deployed for real on the local Docker daemon.
+# Sourced by tests/run.sh with E2E=1 E2E_LARAVEL=1 (it needs a laravel-api checkout
+# to build), after tests/e2e-plain.sh; the harness (check, refuses, ok, not_ok,
+# new_katap, katap, ...) is run.sh's.
 #
 # Project `e2e`: laravel-api (built from a laravel-api checkout) + a static SPA,
 # behind the edge in TLS_MODE=internal, published to a throwaway local registry so
@@ -28,19 +30,15 @@ e2e_teardown() {
         docker compose -p "$project" down --volumes --remove-orphans >/dev/null 2>&1 || true
     done
     docker compose -p katap-edge down --volumes >/dev/null 2>&1 || true
+    docker network rm katap-p-e2e katap-p-e2eecho >/dev/null 2>&1 || true
     docker rm -f katap-e2e-registry >/dev/null 2>&1 || true
 }
 
-# Exit code 6 is curl's "could not resolve host": the name does not exist on that
-# network, as opposed to a slow or refused connection.
-unresolvable() {
-    docker run --rm --network katap-edge --entrypoint sh "$CURL_IMAGE" \
-        -c "curl -sS --max-time 5 telnet://$1 </dev/null; [ \$? -eq 6 ]"
-}
-
-reachable() {
-    docker run --rm --network katap-edge --entrypoint sh "$CURL_IMAGE" \
-        -c "curl -sS --max-time 5 -o /dev/null http://$1"
+# Exit code 6 is curl's "could not resolve host": the name does not exist where the
+# container <id> looks, as opposed to a slow or refused connection.
+unresolvable_from() {
+    docker run --rm --network "container:$1" --entrypoint sh "$CURL_IMAGE" \
+        -c "curl -sS --max-time 5 telnet://$2 </dev/null; [ \$? -eq 6 ]"
 }
 
 # Whether this Docker runs a katap-edge this suite did not start (its own publishes
@@ -102,7 +100,7 @@ e2e() {
     jq -n --arg api "$REG/katap-e2e/laravel-api" --arg web "$REG/katap-e2e/spa" '{
         host: "127.0.0.1",
         projects: {e2e: {
-            api: {type: "laravel-api", repo: "katap-e2e/laravel-api", image: $api, domains: ["api.e2e.test"]},
+            api: {type: "laravel-api-starter", repo: "katap-e2e/laravel-api", image: $api, domains: ["api.e2e.test"]},
             web: {type: "spa", repo: "katap-e2e/spa", image: $web, domains: ["www.e2e.test"]}
         }}}' > "$K/srv/katap.json"
     check "katap apply defines the project from katap.json" katap apply --yes
@@ -127,9 +125,9 @@ e2e() {
         e2e_teardown
         return
     fi
-    order="$(grep -oE 'running api-(migrate|permissions)|starting api(-worker)?\.' <<<"$out" | tr '\n' ' ')"
-    check "deploy order is migrate, permissions, worker, api" \
-        test "$order" = 'running api-migrate running api-permissions starting api-worker. starting api. '
+    order="$(grep -oE 'running api-(migrate|permissions)|starting (a new )?api(-worker)?' <<<"$out" | tr '\n' ' ')"
+    check "deploy order is migrate, permissions, the api beside the one serving, then the worker" \
+        test "$order" = 'running api-migrate running api-permissions starting a new api starting api-worker '
     check "the release is recorded by digest" grep -qxF "IMAGE_API=$ref1" "$K/srv/state/e2e/images.env"
     check "deploy the SPA" katap deploy e2e web "$spa"
 
@@ -149,22 +147,13 @@ e2e() {
         test -n "$(docker port katap-edge-caddy-1 443/tcp 2>/dev/null || true)"
 
     # --- The client address: Caddy overwrites a forged X-Forwarded-For ----------
-    mkdir -p "$K/srv/projects/e2eecho"
-    cat > "$WORK/echo.yml" <<EOF
-services:
-  echo:
-    image: $WHOAMI_IMAGE
-    networks:
-      edge:
-        aliases: [e2eecho-echo]
-networks:
-  edge:
-    name: katap-edge
-    external: true
-EOF
-    printf 'echo.e2e.test {\n\timport katap_site\n\timport katap_proxy e2eecho-echo:80\n}\n' > "$K/srv/projects/e2eecho/site.caddy"
-    docker compose -p e2eecho -f "$WORK/echo.yml" up -d --wait >/dev/null 2>&1
-    katap edge reload >/dev/null 2>&1
+    # An echo service of another project, defined by katap.json alone.
+    local whoami_repo="${WHOAMI_IMAGE%%:*}" whoami_ref="${WHOAMI_IMAGE%%:*}@${WHOAMI_IMAGE##*@}"
+    jq --arg image "$whoami_repo" '.projects.e2eecho = {echo: {type: "service", repo: "traefik/whoami", image: $image,
+        domains: ["echo.e2e.test"], port: 80, health: {command: ["/whoami", "--help"]}}}' "$K/srv/katap.json" > "$K/srv/katap.json.new"
+    mv "$K/srv/katap.json.new" "$K/srv/katap.json"
+    katap apply --yes >/dev/null 2>&1
+    katap deploy e2eecho echo "$whoami_ref" >/dev/null 2>&1
     local echoed client_ip
     echoed="$(edge echo.e2e.test -H 'X-Forwarded-For: 6.6.6.6' https://echo.e2e.test/ || true)"
     check "the echo service answers through the edge" grep -q '^GET / ' <<<"$echoed"
@@ -185,11 +174,13 @@ EOF
     check "Laravel's nginx logs the real client address (${client_ip:-none})" bash -c "[ -n '$client_ip' ] && grep -q '^$client_ip ' <<<'$api_log'"
 
     # --- Isolation --------------------------------------------------------------
+    local echo_id
+    echo_id="$(docker ps -q --filter label=com.docker.compose.project=e2eecho --filter label=com.docker.compose.service=echo | head -n 1)"
     check "only the edge publishes host ports" \
         test -z "$(docker ps --filter label=com.docker.compose.project=e2e --format '{{.Ports}}' | grep -- '->' || true)"
-    check "positive control: a public component is reachable on the edge network" reachable e2e-api:80/up
-    check "another project cannot even resolve this project's database" unresolvable api-db:5432
-    check "another project cannot even resolve this project's Redis" unresolvable api-redis:6379
+    check "another project cannot resolve this project's API" unresolvable_from "$echo_id" e2e-api:80
+    check "…nor its database" unresolvable_from "$echo_id" api-db:5432
+    check "…nor its Redis" unresolvable_from "$echo_id" api-redis:6379
 
     # --- First-deploy bootstrap, a token, and a redeploy that keeps it ----------
     check "bootstrap: the Passport personal access client" \
@@ -210,18 +201,15 @@ EOF
 
     # --- A healthy container whose smoke check fails is rolled back ------------
     # (the smoke check, not only the container healthcheck, decides a deploy)
-    # The smoke text set here fails every release, so putting the one before it
-    # back fails its smoke check too, and the deploy says so; its containers are
-    # back all the same, which the checks below prove.
     set_conf e2e api smoke_body never-in-the-readiness-body
-    refuses "a release whose smoke check fails is rolled back" "failed, and so did putting the release before it back" \
+    refuses "a release whose smoke check fails never takes over" "failed before it took over" \
         env SMOKE_ATTEMPTS=2 SMOKE_INTERVAL_SECONDS=1 KATAP_SRV="$K/srv" "$K/bin/katap" deploy e2e api "$ref1"
     set_conf e2e api smoke_body '"status":"ready"'
     check "…and the release before it is still recorded" grep -qxF "IMAGE_API=$ref2" "$K/srv/state/e2e/images.env"
     check "…and serving" ready
 
     # --- A release that never becomes healthy is rolled back --------------------
-    refuses "an unhealthy release fails the deploy" "failed and was rolled back" katap deploy e2e api "$broken"
+    refuses "an unhealthy release fails the deploy, never taking over" "failed before it took over" katap deploy e2e api "$broken"
     check "after the failed deploy the previous release is still recorded" grep -qxF "IMAGE_API=$ref2" "$K/srv/state/e2e/images.env"
     check "…and is serving" ready
     check "the failure is in the history" grep -qF " failed api IMAGE_API=$broken" "$K/srv/state/e2e/history"
@@ -239,7 +227,7 @@ EOF
     check "the dump records the release it was taken from" grep -qxF "IMAGE_API=$ref1" "$dump.images"
     check "the dump is a readable PostgreSQL archive" \
         docker run --rm -v "$K/srv/backups/e2e:/b:ro" --entrypoint pg_restore \
-            "$(grep -m1 -oE 'postgres:[^ ]+' "$REPO/templates/laravel-api.yml")" --list "/b/$(basename "$dump")"
+            "$(grep -m1 -oE 'postgres:[^ ]+' "$REPO/templates/laravel-api-starter.yml")" --list "/b/$(basename "$dump")"
 
     # After the dump: a table appears (as a later migration would) and a newer
     # release goes live. A restore must remove the first and bring back the release

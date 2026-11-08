@@ -9,13 +9,14 @@
 ## Layout
 
 ```text
-install.sh                     the one-line installer (served from main; installs a release)
+install.sh                     the one-line installer (served from main; installs a signed release)
+release-signers                the SSH keys that sign releases (docs/releasing.md)
 bin/katap                      the CLI (bash 5; runs on the server)
 action.yml, action/            the deploy action applications use
-edge/                          the shared Caddy: compose.yml, Caddyfile, edge.env (defaults), Cloudflare's origin-pull CA
-templates/<type>.*             compose file, deploy settings, secret spec and site block per type
-host/provision.sh              prepares a server; host/systemd/ holds its timers
-lib/                           smoke check, PostgreSQL entrypoint, TLS and app role
+edge/                          the shared Caddy: compose files, Caddyfile, modes/, edge.env (defaults)
+templates/<type>.*             compose file, deploy settings, secret spec and site extras per type
+host/                          provision.sh prepares a server; firewall.sh and systemd/ hold its firewall rule and timers
+lib/                           smoke check, PostgreSQL entrypoint, app role and database
 examples/                      github-workflow.yml: build, push and deploy, for application repositories
 tests/                         static, unit and end-to-end tests
 ```
@@ -26,50 +27,122 @@ On the server:
 |---|---|
 | `/srv/katap` | The tool, root's, at a release's commit |
 | `/srv/katap.json` | Which projects the server runs ([The projects file](projects-file.md)) |
-| `/srv/projects/<project>/` | Each project's compose files, `.conf` files and `site.caddy` |
+| `/srv/projects/<project>/` | Each component's compose file (`.yml`), deploy settings (`.conf`) and site extras (`.caddy`) |
 | `/srv/secrets/<project>/` | Generated secrets (0700) |
-| `/srv/state/<project>/` | What is serving, and the history |
+| `/srv/state/<project>/` | What is serving, the history, and each `service`'s generated compose file (`generated/`) |
+| `/srv/state/networks.json` | Each project's network and fixed addresses ([Networks](#networks)) |
+| `/srv/state/edge/sites/` | The site blocks Katap generates, one file per project |
 | `/srv/backups/<project>/` | Database dumps |
-| `/srv/edge/` | This server's `edge.env` and Cloudflare certificates |
+| `/srv/edge/` | This server's `edge.env`, and in Cloudflare mode the tunnel's token (`cloudflared/tunnel.env`, 0600) |
 | `/etc/katap/katap.env` | Host settings: the backup remote, retention and time limits (each one is described in the file) |
 | `/etc/katap/release` | The installed release (`tag=`, `commit=`) |
+| `/etc/katap/release-signers` | The release-signing keys this server trusts ([Releasing Katap](releasing.md)) |
 
 ## The project contract
 
-`katap check` enforces it, and `katap deploy` refuses a project that breaks it:
+`katap check` enforces it, and every deploy, rollback and redeploy refuses a
+project that breaks it:
 
 - **No `ports:` anywhere.** Docker-published ports bypass the firewall, so this is what keeps databases off the internet.
 - **Every image pinned by digest.** Application images come from the deploy, as `${IMAGE_<COMPONENT>}`.
 - **Every long-running service has a healthcheck**, which the rollout and the automatic rollback rely on.
 - **One-shot services** sit in the `predeploy`, `cron` or `tools` profile and never restart.
-- **Databases never join the edge network.**
-- **Never privileged**, host networking, the host PID namespace or the Docker socket.
-- **No fixed `hostname:`**, and every service a `.conf` names exists.
-- **The `.conf` agrees with `/srv/katap.json`** for every component it declares.
+- **Only the project's own networks and volumes.** No external or named network or volume, so never the edge's or another project's. Katap attaches the project network itself ([Networks](#networks)).
+- **No names or addresses of its own:** no fixed address (`ipv4_address`, `ipv6_address`, `mac_address`), network alias, `container_name`, `links`, `volumes_from` or fixed `hostname:`.
+- **No bind mount under `/srv`**, which holds every project's secrets, state and backups, except Katap's own `lib/`; none of a host system path or the Docker socket; no host devices.
+- **Never privileged**, host networking, or the host's PID, IPC or user namespace; no unconfined security profile.
+- **Capabilities dropped and limits set:** see [Container limits](#container-limits).
+- **The site extras follow their rules** ([Site extras](projects-file.md#site-extras)), and no `site.caddy` is left.
+- **Every service a `.conf` names exists**, and the `.conf` agrees with `/srv/katap.json` for every component it declares.
 
-It also warns, without refusing, about a service that keeps the `NET_RAW`
-capability: add `cap_drop: [NET_RAW]` to it, as the templates do.
+Project names starting `katap-` are refused: they are Katap's own.
 
-## What each template expects from an image
+## Container limits
+
+Every service of every project:
+
+- **drops every Linux capability** (`cap_drop: [ALL]`) and adds back only what its image needs, from `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID` and `NET_BIND_SERVICE`;
+- sets `no-new-privileges:true` in `security_opt`;
+- sets `mem_limit`, `cpus` and `pids_limit`.
+
+`katap check` refuses a service without any of them. The templates set these
+defaults; a project raises them in its own compose file
+(`/srv/projects/<project>/<component>.yml`):
+
+| Service | Memory | CPUs | Processes | Capabilities added |
+|---|---|---|---|---|
+| `spa` | 128m | 0.5 | 128 | `CHOWN`, `SETUID`, `SETGID` (nginx starts as root) |
+| `node-ssr` | 512m | 1 | 256 | none |
+| nestjs-api-starter's API and migrate | 512m | 1 | 256 | none |
+| laravel-api-starter's API | 1g | 1 | 512 | `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID` (nginx and php-fpm start as root) |
+| laravel-api-starter's other services | 512m | 1 | 512 | the same |
+| A `service`, and its migrate | 512m | 1 | 256 | none |
+| PostgreSQL | 512m | 1 | 256 | `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID` |
+| Redis | 256m | 0.5 (a `service`'s: 1) | 128 (a `service`'s: 256) | `CHOWN`, `SETUID`, `SETGID` |
+
+`memswap_limit` equals `mem_limit` in every template, so nothing swaps beyond its
+limit. PostgreSQL starts as root to set up its data directory, then runs as
+`postgres`. Redis starts through its image's entrypoint, which takes ownership of
+its data, then runs as `redis`.
+
+A deploy starts the new release beside the one serving, so the host needs the
+served service's `mem_limit` free at that moment. The deploy checks
+`MemAvailable` first, and refuses with the current release untouched when it is
+short ([What a deploy does](operations.md#what-a-deploy-does)).
+
+The edge is limited too. Caddy drops every capability but `NET_BIND_SERVICE` and
+runs with a read-only root filesystem, 512m, 1 CPU and 256 processes. Cloudflare's
+connector drops them all and runs read-only, with 256m, 0.5 CPU and 128 processes.
+
+## Networks
+
+| Network | Who is on it |
+|---|---|
+| `katap-edge` | The edge alone: Caddy at `CADDY_IP`, and in Cloudflare mode the tunnel's connector at `CLOUDFLARED_IP`. No project joins it |
+| `katap-p-<project>` | One per project: Caddy, and each component's served container once it has passed its checks |
+| `<project>_default` | Compose's own network for the project: every service, databases and Redis included |
+| `katap-cloud` | Components with `"cloudMetadata": true` ([Cloud metadata](#cloud-metadata)) |
+
+**A project's network** gets a /24 from `EDGE_POOL` (`10.254.0.0/16` by default,
+which holds 255 projects), skipping any range that overlaps `EDGE_SUBNET` or
+another network on the host. `katap apply` allocates it and records it in
+`/srv/state/networks.json`; it never moves. In each /24:
+
+| Addresses | Use |
+|---|---|
+| `.1` | The gateway |
+| `.2` | Caddy |
+| `.10` to `.127` | Fixed addresses: two for each server-side caller, one per release ([Trusted proxies](#trusted-proxies)) |
+| `.128/25` | Addresses Docker hands out itself |
+
+A served container joins it under the alias `<project>-<component>`: the name
+Caddy proxies to, and the name the project's own server-side callers use. Nothing
+of one project can resolve or reach another's: the networks are separate.
+Databases and Redis stay on `<project>_default`, which Caddy never joins.
+
+Never delete `networks.json`: running containers hold the addresses it records.
+When the pool is full, apply refuses: give `EDGE_POOL` a larger range in
+`/srv/edge/edge.env`.
+
+## Publishing an image
 
 Every application repository needs its own `Dockerfile`, and a workflow that
-builds and pushes the image: see [Deploying](deploying.md).
+builds and pushes the image: see [Deploying](deploying.md). What the starter
+APIs' images must do is in [Presets](presets.md).
 
-| Template | Must serve | Healthcheck needs | Smoke check |
-|---|---|---|---|
-| `spa` | Port 80; unknown paths answered with `index.html` | `wget` in the image | `GET /` returns 200, with no redirect |
-| `node-ssr` | `0.0.0.0:3000` | `wget` in the image | `GET /` returns 200, with no redirect |
-| `laravel-api`, `nestjs-api` | As their starter repositories define | The starter's own | The starter's readiness endpoint |
-
-Katap's checks only request `/`. They don't prove that client-side routes such as
-`/orders/42` fall back to `index.html`, so test that yourself.
+Katap's checks only request one path. They don't prove that client-side routes
+such as `/orders/42` fall back to `index.html`, so test that yourself.
 
 ### Publishing a SPA image
 
 `spa` serves the built files on port 80, answers unknown paths with `index.html`,
 and contains `wget`. Both `nginx:alpine` with a fallback rule and `caddy:alpine`
 with a `try_files … /index.html` rule work. `/` must answer 200 itself, not
-redirect, because the smoke check follows no redirects.
+redirect, because the smoke check follows no redirects. Docker's guides for
+[Angular](https://docs.docker.com/guides/angular/containerize/),
+[React](https://docs.docker.com/guides/reactjs/containerize/) and
+[Vue](https://docs.docker.com/guides/vuejs/containerize/) build with Node and
+serve with nginx.
 
 ### Publishing a server-rendered image
 
@@ -77,17 +150,15 @@ redirect, because the smoke check follows no redirects.
 contains `wget` (alpine-based Node images do). Katap's generated settings set
 `PORT=3000` and `HOSTNAME=0.0.0.0`. Other runtime variables go in
 `/srv/secrets/<project>/<component>.env`; see [Application settings](projects-file.md#application-settings).
-
-### laravel-api and nestjs-api
-
-Use their own `Dockerfile`, as shipped. A `nestjs-api` component also needs the
-`-migrate` image, built from the `migrate` target of the same commit.
-An arbitrary Laravel or NestJS image doesn't meet these templates' contracts.
+Next.js's [`with-docker` example](https://github.com/vercel/next.js/tree/canary/examples/with-docker)
+(`output: "standalone"`) and Docker's [Next.js guide](https://docs.docker.com/guides/nextjs/containerize/)
+are good starting points. Calling the project's API from the server: see
+[Trusted proxies](#trusted-proxies).
 
 ### Build-time and runtime settings
 
 - **A static SPA** has no server process to read settings, so values such as the API's address are fixed when the image is built. Pass them as build arguments in the workflow that builds the image. A change means a new build.
-- **An API** reads runtime settings from its `.env` file on the server. A change means a new deploy: see [Application settings](projects-file.md#application-settings).
+- **An API** reads runtime settings from its `.env` file on the server. A change takes effect when the component restarts: see [Application settings](projects-file.md#application-settings).
 - **A server-rendered app** has both. What reaches the browser is fixed at build time (Next.js inlines every `NEXT_PUBLIC_*` value into the bundle): pass it as a build argument, written in the workflow or as a repository variable. What only the server reads (the API's internal address, a session secret) is a runtime setting on the server, in `katap env`. A browser value is public by nature; a secret never goes in a build argument.
 
 A generic example. The variable names are placeholders: use the names your
@@ -116,13 +187,14 @@ A build argument ends up in the image, so never pass a secret this way.
 
 ## DNS records
 
-*Where: your DNS provider.*
+*Where: your DNS provider.* In [Cloudflare mode](#cloudflare-mode) the tunnel
+makes each name's record instead.
 
-- **One A record per domain**, pointing at the server's IPv4 address. `katap apply` prints the list. Every name a component serves must be in its `domains` in `katap.json`.
+- **One A record per name**, pointing at the server's IPv4 address. `katap apply` prints the list: every name in a component's `domains` and `redirect` in `katap.json`.
 - **No AAAA records.** The edge listens on IPv4 only, so IPv6 visitors would fail.
-- **`www`:** either its own A record, or a CNAME such as `www.example.com → example.com`. A CNAME only points DNS somewhere; it's not an HTTP redirect. List both names in the component's `domains`, then either:
-  - serve both from its block in `site.caddy`, as generated; both answer the same pages;
-  - or pick one as canonical: list it first in `domains`, serve only it from the proxying block, and give the other a block that redirects to it. The `spa` template's site block shows one. Point the deploy's `url` at the canonical name: the smoke check follows no redirects.
+- **`www`:** either its own A record, or a CNAME such as `www.example.com → example.com`. A CNAME only points DNS somewhere; it's not an HTTP redirect. Then either:
+  - list both names in the component's `domains`; both answer the same pages;
+  - or pick one as canonical: list it in `domains`, and the other in `redirect`, which answers with a 308 to the first domain ([The file](projects-file.md#the-file)). Point the deploy's `url` at the canonical name: the smoke check follows no redirects.
 
 **Check:** `dig +short A example.com` prints `203.0.113.10` for a DNS-only record.
 A Cloudflare-proxied record prints Cloudflare's addresses instead.
@@ -134,24 +206,20 @@ A Cloudflare-proxied record prints Cloudflare's addresses instead.
 | Mode | Use | Needs |
 |---|---|---|
 | `acme` (default) | Let's Encrypt (or ZeroSSL), issued and renewed automatically | DNS pointing at the server; ports 80 and 443 reaching it from the internet |
-| `cloudflare` | Behind Cloudflare's proxy. Only Cloudflare's ranges may connect, which is what makes `CF-Connecting-IP` trustworthy | `origin.pem`, `origin.key` and `cf-origin-pull-ca.pem` in `/srv/edge/certs`; SSL mode Full (strict); Authenticated Origin Pulls on |
+| `cloudflare` | Behind Cloudflare Tunnel, with no inbound port at all | A tunnel made in Cloudflare's dashboard; see [Cloudflare mode](#cloudflare-mode) |
 | `internal` | Local testing only | — |
+
+Switch between `acme` and `cloudflare` with `katap edge acme` and
+`katap edge cloudflare`, never by editing the file: each also renders the sites
+and recomputes the settings that depend on the mode.
 
 **With Cloudflare, choose one of these setups:**
 
 | Cloudflare record | `TLS_MODE` | Status |
 |---|---|---|
 | DNS only (grey cloud) | `acme` | The default. Visitors reach Caddy directly |
-| Proxied (orange cloud) | `cloudflare` | Supported; see [Cloudflare mode](#cloudflare-mode) |
-| Proxied (orange cloud) | `acme` | **Not supported.** Katap doesn't configure or test it |
-
-The last setup has two problems you can see in `edge/Caddyfile`:
-- applications see Cloudflare's addresses as every client's address;
-- the server still accepts direct connections that bypass Cloudflare.
-
-Whether certificates can be issued through the proxy depends on your Cloudflare
-settings (**unverified**). Turning on the orange cloud doesn't switch Katap to
-Cloudflare mode; only `TLS_MODE` does.
+| A tunnel's Public Hostname | `cloudflare` | Supported; see [Cloudflare mode](#cloudflare-mode) |
+| A proxied (orange cloud) A record | any | **Not supported.** Applications would see Cloudflare's addresses as every client's, and the server would still accept connections that bypass Cloudflare |
 
 **Checking HTTPS at the server, bypassing DNS and any proxy** (`acme` mode), from
 your computer:
@@ -162,90 +230,159 @@ curl -sSI --resolve example.com:443:203.0.113.10 https://example.com/
 
 A `200` status with no certificate error means the server's own certificate is valid.
 
-### Cloudflare mode
+## Cloudflare mode
 
-In this mode, Caddy:
-- serves a Cloudflare Origin CA certificate;
-- refuses TLS connections without Cloudflare's client certificate (Authenticated Origin Pulls);
-- drops connections from outside Cloudflare's IPv4 ranges;
-- takes the client's address from `CF-Connecting-IP`.
+In this mode Cloudflare's connector, `cloudflared`, runs beside Caddy on the
+edge's private network. It dials out to Cloudflare and passes each request to
+Caddy over plain HTTP; Cloudflare holds the certificates. So:
 
-1. *Cloudflare dashboard:* set **SSL/TLS** encryption mode to **Full (strict)**.
-2. *Cloudflare dashboard:* create an origin certificate under **SSL/TLS → Origin Server → Origin Certificates → Create Certificate**, covering every domain the server serves, in PEM format. Keep the page open: Cloudflare shows the private key only once. Browsers don't trust this certificate, only Cloudflare does, and Cloudflare sends no expiry reminders for it ([Origin CA](https://developers.cloudflare.com/ssl/origin-configuration/origin-ca/)).
-3. *Server SSH session:*
+- the server publishes no port, and takes no inbound web connection at all; Caddy turns away every request that does not come from the tunnel's connector (`CLOUDFLARED_IP`), so nothing else on the host, a project's own container included, reaches a site with Cloudflare's headers;
+- Caddy trusts one peer, the connector at `CLOUDFLARED_IP`, and takes the client's address from `CF-Connecting-IP` only from it;
+- every request reaches an application with one `X-Forwarded-For`, that address ([Trusted proxies](#trusted-proxies)); the `CF-Connecting-IP` it receives is the same client address, as Caddy decided it.
+
+**Why a tunnel.** There is no public inbound port to protect, no list of
+Cloudflare's IP ranges to keep current, no API token per zone, and no client
+certificate whose expiry takes the sites down. Authenticated Origin Pulls per zone,
+with a CA of your own, is the documented alternative; Katap does not implement it.
+
+1. *Cloudflare dashboard:* **Zero Trust → Networks → Tunnels → Create a tunnel →
+   Cloudflared.** Name it, then copy the token from the install command it shows:
+   the long string starting `eyJ`. Install nothing; Katap runs the connector.
+2. *Server SSH session:*
    ```bash
    katap edge cloudflare
    ```
-   Paste the certificate, then the private key, when it asks. Or pass two files: `katap edge cloudflare origin.pem origin.key`. It:
-   - checks that the key belongs to the certificate;
-   - installs both, with Cloudflare's origin-pull CA certificate (shipped with Katap, valid until 2029);
-   - restarts the edge in Cloudflare mode, or puts the previous mode back if it fails;
-   - then sets `TRUST_CLOUDFLARE_HEADERS=true` for every nestjs-api, and names the components whose next deploy picks it up.
-4. *Cloudflare dashboard:* turn on **SSL/TLS → Origin Server → Authenticated Origin Pulls → Global**, then switch the DNS records to **Proxied**.
+   Paste the token when it asks. Or put it in a file the deploy user can read and
+   pass that: `katap edge cloudflare /path/to/token`, then delete the file. It:
+   - checks that it is a tunnel token, and stores it in `/srv/edge/cloudflared/tunnel.env` (0600);
+   - restarts the edge in Cloudflare mode, every site addressed `http://` and no port published, or puts the previous mode back if that fails;
+   - then sets each component's Cloudflare setting to `true` (`TRUST_CLOUDFLARE_HEADERS`, or a `service`'s `cloudflareEnv`), and prints the names to add and the `katap redeploy` commands that apply the setting.
+3. *Cloudflare dashboard:* in the tunnel, add a **Public Hostname** for each name
+   it printed: **Service** `HTTP`, **URL** `10.254.0.2:80` (`CADDY_IP`).
+   Cloudflare then makes the name's DNS record; delete an A record the name
+   already has first.
+4. *Server:* run the `katap redeploy` commands it printed.
 
-**Back to Let's Encrypt:** `katap edge acme`. It sets `TRUST_CLOUDFLARE_HEADERS=false`
-first, then switches the edge, and names the components to deploy now: until
-they are, their running release still trusts a header any client can send.
+The sites are unreachable from the switch in step 2 until each name's hostname
+exists in step 3. While the edge is in this mode, `katap apply` prints the
+hostnames to add instead of A records.
 
-**Checks.** Each one proves one thing. A failed connection only counts as evidence
-when it fails for the expected reason.
+**Back to Let's Encrypt:** `katap edge acme`. It sets the Cloudflare settings to
+`false` first, then switches the edge (ports 80 and 443, Cloudflare's headers
+removed from every request), and prints the `katap redeploy` commands. Then point
+each name back at the server with A records, and delete the tunnel.
 
-1. **Through Cloudflare** (*your computer*): `curl -sSI https://example.com/` returns a `200` status, with a `server: cloudflare` and a `cf-ray` header. This proves visitors get HTTPS from Cloudflare. It doesn't prove Cloudflare reached your origin, or that its client certificate was accepted: Cloudflare can answer from its cache ([`CF-Cache-Status: HIT`](https://developers.cloudflare.com/cache/concepts/cache-responses/)) without contacting the origin.
+**Checks.**
 
-   Evidence of an origin request needs a request you can see arrive. Choose an endpoint your Cloudflare cache settings don't cache (by default Cloudflare [doesn't cache HTML or JSON](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/), but Cache Rules can change that), request it through Cloudflare, and find that request in the application's logs at the same time (`docker compose -p <project> logs --since 5m <component>`). Katap's edge doesn't log requests itself. A random query string, a `Cache-Control` request header or a response header alone doesn't guarantee the origin was contacted.
-2. **The network path to the origin** (*your computer*):
-   ```bash
-   nc -vz -w 5 203.0.113.10 443
-   ```
-   `succeeded` (or `open`) means nothing in the network blocks you, so the checks below test Caddy. A timeout or `refused` means a firewall or a stopped edge. That's not evidence that origin pulls work.
-3. **The origin certificate and its names** (*your computer*). Origin CA certificates aren't trusted by browsers or `curl` by default, so a plain `curl` to the origin always fails with a certificate error, exit code 60. That failure proves nothing. Trust Cloudflare's Origin CA root explicitly instead:
-   - [`origin_ca_rsa_root.pem`](https://developers.cloudflare.com/ssl/static/origin_ca_rsa_root.pem) for an RSA origin certificate;
-   - [`origin_ca_ecc_root.pem`](https://developers.cloudflare.com/ssl/static/origin_ca_ecc_root.pem) for an ECC one.
-
-   This is a different file from the Authenticated Origin Pulls certificate. Keep the hostname, so SNI and name checking still apply:
-   ```bash
-   openssl s_client -connect 203.0.113.10:443 -servername example.com \
-       -CAfile origin_ca_rsa_root.pem -verify_hostname example.com < /dev/null 2>&1 | grep 'Verify return code'
-   ```
-   `Verify return code: 0 (ok)` proves the origin presents a valid Origin CA certificate for `example.com`. Anything else names the problem: an unknown issuer means the wrong root or certificate; a hostname mismatch means the certificate doesn't cover that name.
-4. **Origin pulls enforced** (*your computer*). Same trust and name, but now as an HTTP request:
-   ```bash
-   curl -sS -o /dev/null --cacert origin_ca_rsa_root.pem \
-       --resolve example.com:443:203.0.113.10 https://example.com/; echo "exit $?"
-   ```
-   - **Expected:** the server certificate is accepted (no exit code 60), then the request fails with a TLS alert for a missing client certificate. On OpenSSL builds it reads `alert certificate required`; others show alert code 1116. The exit code is usually 56 or 35. That proves Caddy demands a client certificate before serving anything.
-   - **A `200`** means origin pulls aren't enforced: check `TLS_MODE` and `katap edge up`.
-   - **Exit code 60** means step 3 hasn't passed yet.
-   - **A connection failure (exit code 7 or 28)** is the network, not origin pulls.
-5. **Non-Cloudflare addresses are dropped.** Caddy also drops any request whose source isn't in Cloudflare's ranges, but only after the TLS handshake. Without Cloudflare's client certificate you can't get that far, so this layer can't be tested from outside. Check the setting instead (*server*): `grep '^TLS_MODE=' /srv/edge/edge.env` prints `TLS_MODE=cloudflare`.
-
-On the server, check the certificate's names and expiry:
-`openssl x509 -in /srv/edge/certs/origin.pem -noout -subject -enddate -ext subjectAltName`.
-
-Never use `curl -k` or `--insecure` as a check, or as configuration: it hides exactly
-what step 3 tests. Error wording varies with the TLS library; the exit codes above
-come from a local test against the same Caddy settings, not from a real Cloudflare
-zone.
+1. **Through Cloudflare** (*your computer*): `curl -sSI https://example.com/` returns a `200` status, with a `server: cloudflare` and a `cf-ray` header.
+2. **The request reached the server** (*server*): it is in the edge's [access log](#access-log), with your own address as its client address. Cloudflare can answer from its cache without contacting the server, so request a path it does not cache.
+3. **The connector is up** (*server*): `sudo docker compose -p katap-edge ps` lists `caddy` and `cloudflared` running; `sudo docker compose -p katap-edge logs cloudflared` shows its connections to Cloudflare.
+4. **No direct path** (*your computer*): `nc -vz -w 5 203.0.113.10 443` fails: nothing on the server listens on 80 or 443 in this mode.
 
 **Limits:**
-- Global Authenticated Origin Pulls uses a certificate shared by every Cloudflare account. It proves a request came through Cloudflare, not through your zone ([global Authenticated Origin Pulls](https://developers.cloudflare.com/ssl/origin-configuration/authenticated-origin-pull/set-up/global/)). Zone-level pulls with your own CA certificate are stricter, but they're **not tested with Katap**.
-- Cloudflare's IPv4 ranges are written into `edge/Caddyfile` and change only with a Katap release.
-- Port 22 still needs direct access for SSH and deploys: Cloudflare's proxy carries only web traffic.
+- Whoever holds the tunnel token can run a connector for your tunnel and receive its traffic. Keep it as secret as a key. To change it, run `katap edge cloudflare` again with the new one.
+- Port 22 still needs direct access for SSH and deploys: the tunnel carries only web traffic.
 
 ## Trusted proxies
 
-Every request reaches an application from Caddy's fixed address on the edge
-network (`CADDY_IP`). Caddy replaces any client-sent `X-Forwarded-For` with the
-address it actually saw.
+Every request reaches an application from Caddy's address on its project's network
+(`.2` of the project's /24), with exactly one `X-Forwarded-For`: the client's
+address as Caddy decided it. That is the peer Caddy sees, or in Cloudflare mode the
+`CF-Connecting-IP` the tunnel's connector passed; never a value a client sent.
+Outside Cloudflare mode, Caddy also removes `CF-Connecting-IP`, `CF-IPCountry` and
+`True-Client-IP` from every request.
 
-- **nestjs-api** trusts exactly `CADDY_IP` (`TRUST_PROXY`).
-- **laravel-api** trusts exactly `CADDY_IP` (`TRUSTED_PROXIES`), read by its base image's nginx. This needs a laravel-api build from commit `0077bff` or later, which also refuses a `/0` network at start. A component created before Katap v2 has `TRUSTED_PROXIES=0.0.0.0/0`: change it to `CADDY_IP` (`katap env <project> <component>`) when it first deploys such a build.
+An application believes `X-Forwarded-For` only from the addresses in its
+`{trusted_proxies}` setting:
+- Caddy's address on the project's network;
+- both fixed addresses of each of the project's **server-side callers**, the components whose server calls the project's APIs. A `node-ssr` is one; a `service` is one with `"serverCaller": true`. Each has two (`.10` and `.11`, then `.12` and `.13`, and so on), one for each release while a deploy runs both.
+
+| Setting | Holds |
+|---|---|
+| nestjs-api-starter's `TRUST_PROXY`, laravel-api-starter's `TRUSTED_PROXIES`, a `service`'s `trustedProxiesEnv` | `{trusted_proxies}`, comma-separated |
+| nestjs-api-starter's `TRUST_CLOUDFLARE_HEADERS`, a `service`'s `cloudflareEnv` | `{cloudflare}`: `true` in Cloudflare mode, else `false` |
+
+**Katap keeps them current.** Every `katap apply`, `katap edge cloudflare` and
+`katap edge acme` recomputes them, and rewrites only those lines in each
+component's settings. It prints what changed, and the `katap redeploy` command for
+each component already serving: a running release reads its settings when it
+starts.
+
+**A server-rendered app calling its API** uses the API's alias on the project's
+network, `http://<project>-<component>:<port>` (for `shop`/`api` on port 3000,
+`http://shop-api:3000`), set as a runtime setting with `katap env`. It passes on
+the `X-Forwarded-For` it received, unchanged, and in Cloudflare mode
+`CF-Connecting-IP` and `CF-IPCountry` too. The API then sees each visitor's own
+address in its rate limits and logs. A browser keeps calling the API's public
+domain.
+
+## Security headers
+
+The edge adds to every response:
+
+| Header | Value | When |
+|---|---|---|
+| `Strict-Transport-Security` | `max-age=31536000` | Always. No `includeSubDomains` and no `preload`: both commit the whole domain beyond this server, so add them per site deliberately |
+| `X-Content-Type-Options` | `nosniff` | Always |
+| `Referrer-Policy` | `strict-origin-when-cross-origin` | Only when the application sent none |
+| `X-Frame-Options` | `SAMEORIGIN` | Only when the application sent none |
+| `Permissions-Policy` | `camera=(), microphone=(), payment=(), usb=(), browsing-topics=()` | Only when the application sent none. Geolocation is left to the application |
+
+It also removes `Server`. A site sets its own value with a deferred header in its
+[site extras](projects-file.md#site-extras), which applies after the edge's:
+
+```caddyfile
+header >X-Frame-Options "DENY"
+header >Strict-Transport-Security "max-age=31536000; includeSubDomains"
+```
+
+## Access log
+
+The edge writes one JSON line per request to `/var/log/caddy/access.log`, in the
+`caddy_logs` volume. It rolls at 50 MiB, keeps 10 files, and keeps none older than
+14 days. The query string and the `Referer` header are dropped (password-reset and
+verification links carry tokens in their query, and a `Referer` can repeat one),
+and Caddy redacts `Cookie` and `Authorization`.
+
+```bash
+sudo docker compose -p katap-edge exec caddy tail -n 20 /var/log/caddy/access.log
+```
+
+## Cloud metadata
+
+A cloud server's metadata service (`169.254.169.254` on AWS, Google Cloud, Azure,
+DigitalOcean and Hetzner; `100.100.100.200` on Alibaba Cloud) hands out the
+machine's credentials. An application tricked into fetching a URL would hand them
+over too. So `host/firewall.sh` rejects every container's TCP traffic to those
+addresses, on every port but 53, and to `fd00:ec2::254` over IPv6, in Docker's
+`DOCKER-USER` chain. Port 53 stays open because some clouds (Google Cloud) serve
+their DNS resolver at the same address.
+`katap-firewall.service` runs it after Docker starts, and again whenever Docker
+restarts.
+
+One network is exempt: `katap-cloud` (`KATAP_CLOUD_SUBNET` in `edge.env`, default
+`10.253.255.0/24`), whose containers cannot reach each other. A component joins it
+only when `katap.json` says so:
+
+```json
+"api": { "type": "nestjs-api-starter", "repo": "you/shop-api", "domains": ["api.example.com"], "cloudMetadata": true }
+```
+
+Its served container and the workers in its `rollout=` then reach the metadata
+service, with `katap-cloud` as their default route. Its one-shots (migrations,
+scheduled jobs, `katap run`) do not. Give it to an application that uses the
+cloud's own credentials, such as Application Default Credentials on Google Cloud.
+It takes effect at the component's next deploy or `katap redeploy`. The host is not
+a container, so its own tools (rclone, for backups) are unaffected.
+
+**Check** (*server*): `sudo iptables -S DOCKER-USER` lists a `REJECT` rule for each
+metadata address, after a `RETURN` rule for `KATAP_CLOUD_SUBNET`.
 
 ## Testing Katap
 
 ```bash
 tests/run.sh          # shellcheck, the contract, secrets, apply, image pulls, ssh-dispatch, the action, deploy keys, install.sh, provisioning, smoke check, edge
-E2E=1 tests/run.sh    # plus a real deploy on local Docker: build laravel-api, apply, deploy, roll back, back up, restore
+E2E=1 tests/run.sh    # plus real deploys on local Docker: apply, deploy, roll back, back up, restore
 ```
 
 Both run inside a pinned Linux container (`tests/runner.Dockerfile`), so a Mac's

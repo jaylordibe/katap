@@ -1,6 +1,6 @@
 """Every setting nestjs-api always requires is one Katap's template provides.
 
-Usage: check_nestjs_settings.py <nestjs-api env.validation.ts> <templates/nestjs-api.env.spec> [<nestjs-api prisma/seed.ts>]
+Usage: check_nestjs_settings.py <nestjs-api env.validation.ts> <templates/nestjs-api-starter.env.spec> [<nestjs-api prisma/seed.ts>]
 
 A key is "always required" when its Joi schema calls `.required()` with no
 `when`/`is:` condition; conditional ones (a provider's API key) are the

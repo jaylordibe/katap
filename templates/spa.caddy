@@ -1,0 +1,6 @@
+# Extras for component __C__'s site, inside the site block Katap generates from
+# katap.json (docs/projects-file.md, "Site extras"): headers, basic_auth on a
+# staging site, a path matcher. Yours to edit; apply never rewrites it, and
+# `katap edge reload` publishes it. Katap refuses one that proxies, serves files,
+# imports, sets TLS or closes the site block: the site, its TLS, the client
+# address and the upstream are Katap's.

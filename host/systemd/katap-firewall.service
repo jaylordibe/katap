@@ -1,0 +1,15 @@
+[Unit]
+Description=Katap: keep containers away from the cloud metadata server
+Documentation=https://github.com/jaylordibe/katap/blob/main/docs/reference.md#cloud-metadata
+# Before Docker starts its containers at boot (Docker keeps the rules it finds in
+# DOCKER-USER), and again whenever Docker restarts.
+Before=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/srv/katap/host/firewall.sh
+
+[Install]
+WantedBy=multi-user.target docker.service

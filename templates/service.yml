@@ -1,0 +1,11 @@
+# Component __C__: a service of your own, any HTTP image, described in katap.json
+# (docs/projects-file.md, "A service of your own").
+#
+# Katap generates its services from katap.json on every apply, into
+# /srv/state/<project>/generated/__C__.yml: __C__ itself, its migration one-shot,
+# its PostgreSQL and Redis. This file is merged over that one and is yours: add an
+# environment value or a volume, raise mem_limit, add a worker service. Anything
+# katap.json can say (port, health, migrate, add-ons) belongs there, not here.
+
+services:
+  __C__: {}

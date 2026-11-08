@@ -1,9 +1,12 @@
 name: Test
 
 # Katap's own checks: shellcheck, the project contract, secrets, deploy refusals,
-# ssh-dispatch, provenance, the action, the smoke check and the edge configuration
-# (tests/run.sh), plus actionlint on every workflow this repository ships. The end-to-end deploy
-# (E2E=1 tests/run.sh) needs a laravel-api checkout and runs locally.
+# ssh-dispatch, the action, the smoke check and the edge configuration, then the
+# end-to-end run with plain images on the runner's Docker (E2E=1 tests/run.sh:
+# isolation between projects, trusted proxies, deploys with no downtime, failed
+# releases never serving, a service with its database, backup and restore), plus
+# actionlint on every workflow this repository ships. The laravel-api starter's own
+# end-to-end deploy (E2E_LARAVEL=1) needs its build and runs locally.
 
 on:
   push:
@@ -16,9 +19,9 @@ permissions:
 
 jobs:
   test:
-    name: tests/run.sh
+    name: tests/run.sh (with end to end)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,8 +45,10 @@ jobs:
           repository: jaylordibe/laravel-api
           path: laravel-api
           persist-credentials: false
-      - name: Run the suite
+      - name: Run the suite, end to end included
         working-directory: katap
+        env:
+          E2E: '1'
         run: tests/run.sh
 
   actionlint:

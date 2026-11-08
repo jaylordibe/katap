@@ -6,7 +6,7 @@
 #
 # Everything marked `required` must be filled in on the host before the first
 # deploy: `katap deploy` refuses while one is empty. `frontend:url` and
-# `frontend:origins` come from the project's one spa or node-ssr component with
+# `frontend:origins` come from the project's one frontend component (frontend=true in its .conf) with
 # domains (https://<its first domain>, and every domain); with none or several
 # they are `required` too. Anything else the application
 # reads (mail credentials, storage, HORIZON_DASHBOARD_EMAILS, ...) is added to the
@@ -14,6 +14,10 @@
 
 [db]
 POSTGRES_PASSWORD=hex:32
+# The application's database and role, made once at the database's first start;
+# backup and restore read them. Never change them after the first deploy.
+APP_DB_NAME=literal:app
+APP_DB_USER=literal:app
 APP_DB_PASSWORD=hex:32
 
 [redis]
@@ -33,8 +37,8 @@ LOG_CHANNEL=literal:stderr
 DB_CONNECTION=literal:pgsql
 DB_HOST=literal:__C__-db
 DB_PORT=literal:5432
-DB_DATABASE=literal:app
-DB_USERNAME=literal:app
+DB_DATABASE=same:APP_DB_NAME
+DB_USERNAME=same:APP_DB_USER
 DB_PASSWORD=same:APP_DB_PASSWORD
 # Encrypted on the project network. `require` does not verify the self-signed
 # server certificate; the link never leaves this host.
@@ -45,10 +49,13 @@ REDIS_PASSWORD=same:REDIS_PASSWORD
 CACHE_STORE=literal:redis
 QUEUE_CONNECTION=literal:redis
 SESSION_DRIVER=literal:redis
-# The edge's own address: the only proxy that connects to this container. The
-# base image's nginx takes the client address from X-Forwarded-For only when the
-# request comes from it, and refuses a /0 network at start.
-TRUSTED_PROXIES=literal:{caddy_ip}
+# The proxy hops whose X-Forwarded-For is believed: the edge's address on this
+# project's network, and the fixed addresses of the project's server-rendered web
+# apps, comma-separated, kept current by every `katap apply` (docs/reference.md,
+# "Trusted proxies"). The base image's nginx takes the client address from
+# X-Forwarded-For only when the request comes from one of them, and refuses a /0
+# network at start.
+TRUSTED_PROXIES=literal:{trusted_proxies}
 PASSPORT_PRIVATE_KEY=rsa-private:passport
 PASSPORT_PUBLIC_KEY=rsa-public:passport
 MAIL_MAILER=required

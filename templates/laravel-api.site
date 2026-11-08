@@ -1,5 +1,0 @@
-# __C__ (laravel-api)
-__DOMAINS__ {
-	import katap_site
-	import katap_proxy __UPSTREAM__
-}

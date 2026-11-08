@@ -4,14 +4,16 @@
 # it never touches project data, secrets or running containers. install.sh runs it
 # after checking out a release; run it by hand only from a checkout at /srv/katap.
 #
-#   sudo /srv/katap/host/provision.sh [--harden-ssh]
+#   sudo /srv/katap/host/provision.sh [--no-harden-ssh]
 #
 # Katap must already be at /srv/katap (the systemd units, the `katap` command and
 # every deploy key's forced command name that path).
 #
-#   --harden-ssh    password and keyboard-interactive login off, root by key only.
-#                   Refused unless an authorised key already exists for root or the
-#                   user running sudo, so it cannot lock you out.
+# SSH is hardened by default (password and keyboard-interactive login off, root by
+# key only) once an authorised key exists for root or the user running sudo, so it
+# cannot lock you out; without one it is left as it is, and said so.
+#
+#   --no-harden-ssh    leave sshd's settings as they are.
 #
 # Environment: KATAP_DEPLOY_USER (deploy), KATAP_SWAP_SIZE (2G; 0 skips).
 set -euo pipefail
@@ -23,18 +25,42 @@ SWAP_SIZE="${KATAP_SWAP_SIZE:-2G}"
 log() { echo "provision: $*"; }
 die() { echo "provision: $*" >&2; exit 1; }
 
-# Writes this host's edge settings once, from the tool's defaults, so a later
-# release that changes a default never moves this host's edge: CADDY_IP and the
-# TLS mode are baked into secrets already generated. Never overwritten.
+# Docker's apt signing key, by fingerprint (https://docs.docker.com/engine/install/).
+DOCKER_KEY_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88
+
+# Whether <key file> holds exactly one key, and that key is Docker's: a file with
+# Docker's key and another beside it would have apt trust both.
+docker_key_is_dockers() {
+    local primaries
+    primaries="$(gpg --show-keys --with-colons "$1" 2>/dev/null | awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }')" || return 1
+    [ "$primaries" = "$DOCKER_KEY_FINGERPRINT" ]
+}
+
+# Whether <admin> or root has an authorised key, the proof that key login works
+# before passwords are turned off. A deploy key is not one: it is the deploy user's,
+# bound to a forced command.
+admin_key_exists() {
+    local admin="$1" home
+    home="$(getent passwd "$admin" | cut -d: -f6)"
+    [ -s "$home/.ssh/authorized_keys" ] || [ -s /root/.ssh/authorized_keys ]
+}
+
+# Writes this host's edge settings from the tool's defaults, so a later release
+# that changes a default never moves this host's edge: its addresses are recorded
+# in what already runs. A value already there is never changed; a setting a newer
+# release added is appended with its default.
 pin_edge_settings() {
-    local defaults="$1" dest="$2"
-    [ ! -f "$dest" ] || return 0
-    {
-        echo "# This host's edge settings; they override $defaults key by key."
-        echo "# Written once by host/provision.sh from the defaults of the Katap release it ran."
-        echo "# Change a value here, then run: katap edge up"
-        grep -E '^[A-Z_]+=' "$defaults"
-    } > "$dest"
+    local defaults="$1" dest="$2" line
+    if [ ! -f "$dest" ]; then
+        {
+            echo "# This host's edge settings; they override $defaults key by key."
+            echo "# Written by host/provision.sh from the defaults of the Katap release it ran."
+            echo "# Change a value here, then run: katap edge up"
+        } > "$dest"
+    fi
+    while IFS= read -r line; do
+        grep -qE "^${line%%=*}=" "$dest" || printf '%s\n' "$line" >> "$dest"
+    done < <(grep -E '^[A-Z_]+=' "$defaults")
 }
 
 # Writes /srv/katap.json once: the projects `katap apply` creates. Root-owned and
@@ -68,10 +94,10 @@ main() {
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo)."
 [ -x "$KATAP_ROOT/bin/katap" ] || die "install Katap at $KATAP_ROOT first (see install.sh)."
 
-harden_ssh=false
+harden_ssh=true
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --harden-ssh) harden_ssh=true; shift ;;
+        --no-harden-ssh) harden_ssh=false; shift ;;
         *) die "unknown option '$1'." ;;
     esac
 done
@@ -92,7 +118,10 @@ apt-get install -y -q ca-certificates curl gnupg jq openssl util-linux git ufw u
 if ! command -v docker >/dev/null; then
     log "installing Docker Engine from Docker's repository."
     install -m 0755 -d /etc/apt/keyrings
-    curl -fsSL "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc
+    curl -fsSL "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc.new
+    docker_key_is_dockers /etc/apt/keyrings/docker.asc.new \
+        || { rm -f /etc/apt/keyrings/docker.asc.new; die "the key downloaded from download.docker.com is not Docker's ($DOCKER_KEY_FINGERPRINT); nothing was installed."; }
+    mv /etc/apt/keyrings/docker.asc.new /etc/apt/keyrings/docker.asc
     chmod a+r /etc/apt/keyrings/docker.asc
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" \
         > /etc/apt/sources.list.d/docker.list
@@ -140,8 +169,10 @@ fi
 
 # --- Firewall -------------------------------------------------------------------
 # Defence in depth only: ports Docker publishes bypass ufw, which is why Katap's
-# contract allows the edge alone to publish any.
-ufw allow OpenSSH >/dev/null
+# contract allows the edge alone to publish any. SSH is rate-limited (six new
+# connections in 30 seconds per address); key login is what keeps it shut.
+ufw delete allow OpenSSH >/dev/null 2>&1 || true
+ufw limit OpenSSH >/dev/null
 ufw allow 80/tcp >/dev/null
 ufw allow 443/tcp >/dev/null
 ufw allow 443/udp >/dev/null
@@ -163,7 +194,7 @@ install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 0700 "$deploy_home/.ssh"
 
 # Everything about this host's projects lives under /srv, outside the tool, so a
 # release of Katap replaces the tool and nothing else.
-install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 0755 /srv/state /srv/edge /srv/edge/certs /srv/projects
+install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 0755 /srv/state /srv/edge /srv/projects
 install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 0700 /srv/secrets /srv/backups
 # The tool is root's and only readable by the deploy user: install.sh runs git in
 # it as root, which must never pick up hooks or config another user wrote, and the
@@ -206,12 +237,13 @@ fi
 chown "root:$DEPLOY_USER" /etc/katap/katap.env
 chmod 0640 /etc/katap/katap.env
 
-# --- SSH hardening (opt-in) -----------------------------------------------------
-if [ "$harden_ssh" = true ]; then
-    admin="${SUDO_USER:-root}"
-    admin_home="$(getent passwd "$admin" | cut -d: -f6)"
-    [ -s "$admin_home/.ssh/authorized_keys" ] || [ -s /root/.ssh/authorized_keys ] \
-        || die "--harden-ssh refused: no authorised key for '$admin' or root, so key login is not proven to work."
+# --- SSH hardening (by default) ---------------------------------------------------
+admin="${SUDO_USER:-root}"
+if [ "$harden_ssh" = false ]; then
+    log "SSH: left as it is (--no-harden-ssh)."
+elif ! admin_key_exists "$admin"; then
+    log "WARNING: SSH not hardened: no authorised key for '$admin' or root, so key login is not proven to work. Add one, then run this again."
+else
     cat > /etc/ssh/sshd_config.d/10-katap.conf <<'SSHD'
 PasswordAuthentication no
 KbdInteractiveAuthentication no
@@ -224,11 +256,21 @@ fi
 
 # --- Timers ---------------------------------------------------------------------
 # Named, never globbed: a file that is not part of the release never becomes a unit.
-units=(katap-cron.service katap-cron.timer katap-backup.service katap-backup.timer)
+units=(katap-cron.service katap-cron.timer katap-backup.service katap-backup.timer katap-firewall.service)
 install -m 0644 "${units[@]/#/$KATAP_ROOT/host/systemd/}" /etc/systemd/system/
 sed -i "s/^User=.*/User=$DEPLOY_USER/" /etc/systemd/system/katap-cron.service /etc/systemd/system/katap-backup.service
 systemctl daemon-reload
 systemctl enable --now katap-cron.timer katap-backup.timer
+# The metadata server, out of every container's reach from every start of Docker
+# on (host/firewall.sh). On a host upgraded from Katap v2 its applications still
+# reach it the old way until they are redeployed with "cloudMetadata": true, so
+# the block starts there when docs/updating.md says, not now.
+if [ -n "$(ls -A /srv/projects 2>/dev/null)" ] && [ ! -f /srv/state/networks.json ]; then
+    log "the metadata block is installed, not turned on: turn it on once every API that uses the cloud's credentials is redeployed with \"cloudMetadata\": true (sudo systemctl enable --now katap-firewall; docs/updating.md)."
+else
+    systemctl enable katap-firewall.service
+    systemctl restart katap-firewall.service
+fi
 
 # --- The edge -------------------------------------------------------------------
 sudo -u "$DEPLOY_USER" "$KATAP_ROOT/bin/katap" edge up

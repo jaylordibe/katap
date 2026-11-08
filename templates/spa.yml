@@ -13,8 +13,13 @@ services:
   __C__:
     image: ${IMAGE___CU__:-registry.invalid/katap/unreleased@sha256:0000000000000000000000000000000000000000000000000000000000000000}
     restart: unless-stopped
+    # nginx starts as root, prepares its cache, and runs its workers as nginx.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID]
     mem_limit: 128m
-    cap_drop: [NET_RAW]
+    memswap_limit: 128m
+    cpus: 0.5
+    pids_limit: 128
     security_opt:
       - no-new-privileges:true
     logging:
@@ -29,13 +34,3 @@ services:
       retries: 3
       start_period: 10s
       start_interval: 2s
-    networks:
-      default: {}
-      edge:
-        aliases:
-          - ${KATAP_PROJECT}-__C__
-
-networks:
-  edge:
-    name: katap-edge
-    external: true

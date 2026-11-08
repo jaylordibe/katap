@@ -27,7 +27,7 @@ if [ "${KATAP_TEST_IN_RUNNER:-}" != 1 ]; then
     [ ! -t 1 ] || tty='-t'
     # shellcheck disable=SC2086 # $tty is empty or one flag.
     exec docker run --rm $tty \
-        -e KATAP_TEST_IN_RUNNER=1 -e E2E -e E2E_LARAVEL_API -e E2E_BASE_IMAGE -e E2E_KEEP \
+        -e KATAP_TEST_IN_RUNNER=1 -e E2E -e E2E_LARAVEL -e E2E_LARAVEL_API -e E2E_BASE_IMAGE -e E2E_KEEP \
         -v /var/run/docker.sock:/var/run/docker.sock \
         -v "$REPO:$REPO" -w "$REPO" \
         -v "$(cd "$REPO/.." && pwd):$(cd "$REPO/.." && pwd):ro" \
@@ -137,7 +137,7 @@ check "every link and anchor in README.md and docs/ resolves, and every docs ref
 # required: a key missing here means a nestjs-api that never starts.
 if [ -f "$REPO/../nestjs-api/src/config/env.validation.ts" ]; then
     check "the nestjs-api template provides every setting nestjs-api always requires, its seeder's included" \
-        python3 "$REPO/tests/check_nestjs_settings.py" "$REPO/../nestjs-api/src/config/env.validation.ts" "$REPO/templates/nestjs-api.env.spec" "$REPO/../nestjs-api/prisma/seed.ts"
+        python3 "$REPO/tests/check_nestjs_settings.py" "$REPO/../nestjs-api/src/config/env.validation.ts" "$REPO/templates/nestjs-api-starter.env.spec" "$REPO/../nestjs-api/prisma/seed.ts"
 else
     not_ok "the nestjs-api template provides every setting nestjs-api always requires, its seeder's included" "no nestjs-api checkout beside this one"
 fi
@@ -167,32 +167,31 @@ check "every fixed image in the edge and templates is pinned by digest" \
 
 # Moved from nestjs-api test/external-exposure.e2e-spec.ts: the edge, not the
 # application, now owns these, so they are asserted where the edge lives.
-caddyfile="$(cat "$REPO/edge/Caddyfile")"
 check "the edge has exactly one reverse_proxy, inside katap_proxy" \
     bash -c "[ \"\$(grep -cE '^[[:space:]]*reverse_proxy ' '$REPO/edge/Caddyfile')\" = 1 ] && grep -qE '^[[:space:]]reverse_proxy \{args\[0\]\} \{' '$REPO/edge/Caddyfile'"
-check "no site template proxies around katap_proxy" \
-    no_match 'reverse_proxy' "$REPO"/templates/*.site
-check "every site template imports katap_site and proxies through katap_proxy" \
-    bash -c "for f in '$REPO'/templates/*.site; do grep -qE '^\simport katap_site$' \"\$f\" && grep -qE '^\simport katap_proxy __UPSTREAM__$' \"\$f\" || exit 1; done"
-check "behind Cloudflare the client address comes from CF-Connecting-IP" \
-    grep -qF 'header_up X-Forwarded-For {http.request.header.CF-Connecting-IP}' <<<"$caddyfile"
+check "no template's site extras proxy around katap_proxy" \
+    no_match 'reverse_proxy' "$REPO"/templates/*.caddy
+check "in every mode a proxied request carries one X-Forwarded-For: the client address Caddy decided" \
+    bash -c "awk '/^\(katap_proxy\) \{/ { on = 1 } on' '$REPO/edge/Caddyfile' | grep -qxF \$'\\t\\theader_up X-Forwarded-For {client_ip}'"
 check "outside Cloudflare mode the edge removes Cloudflare's client-address headers" \
-    bash -c "for m in acme internal; do awk -v m=\"(client_ip_\$m) {\" '\$0 == m { on = 1; next } on && /^}/ { exit } on' '$REPO/edge/Caddyfile' | grep -qxF \$'\\theader_up -CF-Connecting-IP' || exit 1; done"
-check "Cloudflare mode requires the origin-pull client certificate and Cloudflare's ranges" \
-    bash -c "grep -qF 'mode require_and_verify' '$REPO/edge/Caddyfile' && grep -qF '@katap_not_cloudflare not remote_ip 173.245.48.0/20' '$REPO/edge/Caddyfile'"
-check "the vendored Cloudflare origin-pull CA is that CA, and is not about to expire" \
-    bash -c "openssl x509 -in '$REPO/edge/cloudflare-origin-pull-ca.pem' -noout -subject | grep -qE 'CN ?= ?origin-pull\.cloudflare\.net' && openssl x509 -in '$REPO/edge/cloudflare-origin-pull-ca.pem' -noout -checkend \$((90 * 24 * 3600))"
-check "the nestjs-api site matches exactly the Swagger subtree" \
-    grep -qxF $'\t@docs path /api/docs /api/docs/*' "$REPO/templates/nestjs-api.site"
+    bash -c "awk '\$0 == \"(client_ip_acme) {\" { on = 1; next } on && /^}/ { exit } on' '$REPO/edge/Caddyfile' | grep -qxF \$'\\theader_up -CF-Connecting-IP' && awk '\$0 == \"(client_ip_internal) {\" { on = 1; next } on && /^}/ { exit } on' '$REPO/edge/Caddyfile' | grep -qxF \$'\\timport client_ip_acme'"
+check "Cloudflare mode believes CF-Connecting-IP from the tunnel's connector alone, strictly" \
+    bash -c "f='$REPO/edge/modes/global-cloudflare.caddy'; grep -qxF \$'\\ttrusted_proxies static {\$CLOUDFLARED_IP}/32' \$f && grep -qxF \$'\\tclient_ip_headers CF-Connecting-IP' \$f && grep -qxF \$'\\ttrusted_proxies_strict' \$f && ! grep -q 'trusted_proxies' '$REPO/edge/modes/global-acme.caddy' '$REPO/edge/modes/global-internal.caddy'"
+check "no Cloudflare address range is written into the edge (the tunnel needs none)" \
+    no_match '173\.245\.48\.0' "$REPO/edge"
+check "only the public mode publishes ports: none in the edge's base or Cloudflare file" \
+    bash -c "grep -q 'ports:' '$REPO/edge/compose.public.yml' && ! grep -q 'ports:' '$REPO/edge/compose.yml' '$REPO/edge/compose.cloudflare.yml'"
+check "the nestjs-api site extras match exactly the Swagger subtree" \
+    grep -qxF '@docs path /api/docs /api/docs/*' "$REPO/templates/nestjs-api-starter.caddy"
 
 # --- add and check --------------------------------------------------------------
 
 section "katap add / katap check"
 
 K="$(new_katap)"
-check "add laravel-api" katap add shop laravel-api api api.shop.test
+check "add laravel-api" katap add shop laravel-api-starter api api.shop.test
 check "add spa" katap add shop spa web shop.test www.shop.test
-check "add nestjs-api" katap add blog nestjs-api api api.blog.test
+check "add nestjs-api" katap add blog nestjs-api-starter api api.blog.test
 check "add spa to a second project" katap add blog spa web blog.test
 check "add node-ssr" katap add blog node-ssr ssr ssr.blog.test
 check "add an internal-only component (no domain)" katap add tools spa docs
@@ -201,41 +200,42 @@ refuses "a project name is validated" "invalid project name" katap add Shop spa 
 refuses "a component name is validated (no hyphen)" "invalid component name" katap add shop spa my-web x.test
 refuses "a domain is validated" "invalid domain" katap add shop spa web 'x.test;rm'
 refuses "an unknown type is refused" "unknown type" katap add shop rails api x.test
-check "site.caddy routes each domain to its component" \
-    bash -c "grep -qxF 'api.shop.test {' '$K/srv/projects/shop/site.caddy' && grep -qxF $'\timport katap_proxy shop-api:80' '$K/srv/projects/shop/site.caddy' && grep -qxF 'shop.test, www.shop.test {' '$K/srv/projects/shop/site.caddy' && grep -qxF $'\timport katap_proxy blog-api:3000' '$K/srv/projects/blog/site.caddy'"
-check "an internal-only component gets no site" test ! -e "$K/srv/projects/tools/site.caddy"
+KATAP_DOCKER=true katap edge reload >/dev/null 2>&1
+check "the edge's sites are generated from each component's domains, routing each to its alias on the project network" \
+    bash -c "s='$K/srv/state/edge/sites'; grep -qxF 'api.shop.test {' \$s/shop.caddy && grep -qxF \$'\\timport katap_proxy shop-api:80' \$s/shop.caddy && grep -qxF 'shop.test, www.shop.test {' \$s/shop.caddy && grep -qxF \$'\\timport katap_proxy blog-api:3000' \$s/blog.caddy"
+check "…every site importing katap_site and its component's extras, in place" \
+    bash -c "[ \"\$(grep -c \$'^\\timport katap_site\$' '$K/srv/state/edge/sites/shop.caddy')\" = 2 ] && grep -qxF \$'\\timport /etc/caddy/projects/shop/web.caddy' '$K/srv/state/edge/sites/shop.caddy'"
+check "…extras seeded from the type, once" bash -c "cmp <(sed 's/__C__/api/g' '$REPO/templates/nestjs-api-starter.caddy') '$K/srv/projects/blog/api.caddy'"
+check "an internal-only component gets no site" bash -c "! grep -q 'tools-docs' '$K/srv/state/edge/sites/tools.caddy'"
 check "katap add writes the project under the host directory, nothing into the tool" \
     bash -c "[ -f '$K/srv/projects/shop/api.conf' ] && [ ! -e '$K/projects' ] && [ -z \"\$(find '$K/bin' '$K/templates' '$K/edge' '$K/lib' -newer '$K/srv/projects/shop/api.conf' -type f)\" ]"
 
 check "laravel-api + spa meet the project contract" katap check shop
 check "nestjs-api + spa + node-ssr meet the project contract" katap check blog
-drops_net_raw() {
+hardened() {
     local p
     for p in "$@"; do
-        rendered "$p" | jq -e '[.services[] | (.cap_drop // []) | index("NET_RAW")] | all' >/dev/null || return 1
+        rendered "$p" | jq -e '[.services[] | ((.cap_drop // []) | index("ALL")) != null and ((.cap_add // []) - ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "NET_BIND_SERVICE"] | length) == 0 and ((.security_opt // []) | index("no-new-privileges:true")) != null and .mem_limit != null and .cpus != null and .pids_limit != null] | all' >/dev/null || return 1
     done
 }
-no_net_raw_warning() { local out; out="$(katap check "$@" 2>&1)" && ! grep -qF 'keep NET_RAW' <<<"$out"; }
-check "every template's every service drops NET_RAW (no forged traffic on a shared network)" drops_net_raw shop blog
-check "…so katap check has nothing to warn about" no_net_raw_warning shop blog
+check "every template's every service drops every capability, adds back only allowed ones, has no-new-privileges and its limits" hardened shop blog
+check "…a Node server needs none back, PostgreSQL and Redis only what their entrypoints use" \
+    test "$(rendered blog | jq -c '[.services.ssr.cap_add, .services["api-db"].cap_add, .services["api-redis"].cap_add]')" = '[null,["CHOWN","DAC_OVERRIDE","FOWNER","SETUID","SETGID"],["CHOWN","DAC_OVERRIDE","FOWNER","SETUID","SETGID"]]'
 check "no template's placeholder image can be pulled from anywhere" \
-    bash -c "! grep -hoE ':-[^}]+}' '$REPO'/templates/*.yml | grep -vE '^:-registry\.invalid/katap/unreleased@sha256:0{64}}\$'"
-cp "$K/srv/projects/shop/api.yml" "$WORK/api.yml.before"
-sed -i '/cap_drop: \[NET_RAW\]/d' "$K/srv/projects/shop/api.yml"
-check_out="$(katap check shop 2>&1)" && check_rc=0 || check_rc=$?
-check "a compose file from an older template that keeps NET_RAW is warned about, naming its services, and still passes" \
-    bash -c "[ $check_rc = 0 ] && grep -qF 'keep NET_RAW' <<<\"\$1\" && grep -qE '(^| )api-worker ' <<<\"\$1\"" _ "$check_out"
-cp "$WORK/api.yml.before" "$K/srv/projects/shop/api.yml"
+    bash -c "! grep -hE '^\s*image:' '$REPO'/templates/*.yml | grep -oE ':-[^}]+}' | grep -vE '^:-registry\.invalid/katap/unreleased@sha256:0{64}}\$'"
 
 shop_config="$(rendered shop)"
 check "laravel worker stop grace period >= 75s (HORIZON_TIMEOUT + 15s)" \
     test "$(seconds "$(jq -r '.services["api-worker"].stop_grace_period' <<<"$shop_config")")" -ge 75
 check "nestjs-api stop grace period > its 25s drain" \
     test "$(seconds "$(rendered blog | jq -r '.services.api.stop_grace_period')")" -gt 25
-check "only the public services join the edge" \
-    test "$(jq -r '[.services | to_entries[] | select(.value.networks | has("edge")) | .key] | sort | join(" ")' <<<"$shop_config")" = "api web"
-check "the edge alias is <project>-<component>" \
-    test "$(jq -r '.services.api.networks.edge.aliases[0]' <<<"$shop_config")" = "shop-api"
+only_default_network() {
+    local p
+    for p in "$@"; do
+        [ "$(rendered "$p" | jq -c '[(.networks | keys[]), (.services[] | (.networks // {}) | keys[])] | unique')" = '["default"]' ] || return 1
+    done
+}
+check "no template declares a network beyond the project's own default: Katap attaches the project network" only_default_network shop blog
 check "laravel runtime modes" \
     test "$(jq -r '[.services.api, .services["api-worker"], .services["api-migrate"], .services["api-scheduler"]] | map(.environment.APP_RUNTIME_MODE) | join(" ")' <<<"$shop_config")" = "api worker migrate scheduler"
 check "the permission sync is the declared PermissionsSeeder one-shot" \
@@ -261,9 +261,61 @@ open(p, "w").write(s.replace("    profiles: [cron]\n    restart: '"'"'no'"'"'", 
 mutate "a long-running service without a healthcheck" "without a healthcheck" '
 import sys, re; p = sys.argv[1] + "/web.yml"; s = open(p).read()
 open(p, "w").write(re.sub(r"    healthcheck:\n(      .*\n)+", "", s))'
-mutate "a database on the edge network" "a data service is on the edge network" '
+mutate "a database on the edge's network (external)" "a project declares only networks of its own" '
 import sys; p = sys.argv[1] + "/api.yml"; s = open(p).read()
-open(p, "w").write(s.replace("    shm_size: 256mb\n", "    shm_size: 256mb\n    networks: [default, edge]\n", 1))'
+s = s.replace("    shm_size: 256mb\n", "    shm_size: 256mb\n    networks: [default, edge]\n", 1)
+open(p, "w").write(s + "networks:\n  edge:\n    name: katap-edge\n    external: true\n")'
+mutate "a pgvector database joining another project's network by name, not external" "a project declares only networks of its own" '
+import sys, re; p = sys.argv[1] + "/api.yml"; s = open(p).read()
+s = re.sub(r"postgres:18\.6@sha256:[0-9a-f]+", "pgvector/pgvector:pg18@sha256:" + "a" * 64, s)
+s = s.replace("    shm_size: 256mb\n", "    shm_size: 256mb\n    networks: [default, theirs]\n", 1)
+open(p, "w").write(s + "networks:\n  theirs:\n    name: blog_default\n")'
+mutate "a network with addresses of its own" "a project declares only networks of its own" '
+import sys; p = sys.argv[1] + "/api.yml"; s = open(p).read()
+open(p, "w").write(s + "networks:\n  default:\n    ipam:\n      config:\n        - subnet: 10.254.9.0/24\n")'
+mutate "the project network declared in a compose file" "a project declares only networks of its own" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+s = s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    networks: [default, katap]\n", 1)
+open(p, "w").write(s + "networks:\n  katap:\n    name: katap-p-shop\n    external: true\n")'
+mutate "a fixed IPv4 address (the edge's, say)" "a fixed address; Katap assigns every fixed address" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    networks:\n      default:\n        ipv4_address: 10.254.1.2\n", 1))'
+mutate "a fixed MAC address" "a fixed address; Katap assigns every fixed address" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    mac_address: 02:42:0a:fe:01:02\n", 1))'
+mutate "a network alias" "a network alias, container_name or link" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    networks:\n      default:\n        aliases: [blog-api]\n", 1))'
+mutate "a container_name" "a network alias, container_name or link" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    container_name: blog-api\n", 1))'
+mutate "volumes_from" "volumes_from" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    volumes_from: [api-db]\n", 1))'
+mutate "another project's volume, by name" "a project mounts only volumes of its own" '
+import sys; p = sys.argv[1] + "/api.yml"; s = open(p).read()
+open(p, "w").write(s.replace("volumes:\n  api-db:\n", "volumes:\n  api-db:\n    name: blog_api-db\n", 1))'
+mutate "an external volume" "a project mounts only volumes of its own" '
+import sys; p = sys.argv[1] + "/api.yml"; s = open(p).read()
+open(p, "w").write(s.replace("volumes:\n  api-db:\n", "volumes:\n  api-db:\n    external: true\n", 1))'
+mutate "a bind mount of the host's secrets" "or a path under it, which holds every project" '
+import sys, os; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+srv = os.path.dirname(os.path.dirname(sys.argv[1]))
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    volumes:\n      - " + srv + "/secrets/blog:/stolen:ro\n", 1))'
+mutate "a bind mount of the host directory itself" "or a path under it, which holds every project" '
+import sys, os; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+srv = os.path.dirname(os.path.dirname(sys.argv[1]))
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    volumes:\n      - " + srv + ":/everything:ro\n", 1))'
+mutate "a bind mount of /run (where the Docker socket lives)" "bind-mounts /run, /var/run or /home" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    volumes:\n      - /run:/hostrun\n", 1))'
+mutate "a volume over a host path" "a volume over a host path or another driver" '
+import sys; p = sys.argv[1] + "/api.yml"; s = open(p).read()
+open(p, "w").write(s.replace("volumes:\n  api-db:\n", "volumes:\n  api-db:\n    driver_opts: {type: none, o: bind, device: /var/run}\n", 1))'
+mutate "the default bridge network (shared by every container on the host)" "network_mode bridge" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    network_mode: bridge\n", 1))'
+refuses "a project named katap-… is refused (the edge is the compose project katap-edge)" "Katap's own" katap add katap-edge spa web x.test
 mutate "a fixed hostname" "a fixed hostname" '
 import sys; p = sys.argv[1] + "/api.yml"; s = open(p).read()
 open(p, "w").write(s.replace("    stop_grace_period: 90s\n", "    stop_grace_period: 90s\n    hostname: worker\n", 1))'
@@ -280,6 +332,8 @@ rm -rf "$K/srv/projects/bad"
 section "katap secrets"
 
 env_get() { grep -E "^$2=" "$1" | head -n1 | cut -d= -f2-; }
+# The first three octets of the /24 the registry gives a project.
+net_of() { local s; s="$(jq -r --arg p "$1" '.projects[$p].subnet' "$K/srv/state/networks.json")"; echo "${s%.0/24}"; }
 unescape_pem() { printf '%b\n' "$1"; }
 
 secrets_laravel_ok() {
@@ -295,7 +349,7 @@ secrets_laravel_ok() {
     ! grep -q 'POSTGRES_PASSWORD' "$app" "$redis" || { echo "the superuser password is outside the database's own file"; return 1; }
     ! grep -q 'REDIS' "$db" || { echo "Redis secrets are in the database's file"; return 1; }
     [ "$(env_get "$app" APP_URL)" = https://api.shop.test ] || { echo "APP_URL"; return 1; }
-    [ "$(env_get "$app" TRUSTED_PROXIES)" = "$(grep '^CADDY_IP=' "$K/edge/edge.env" | cut -d= -f2)" ] || { echo "TRUSTED_PROXIES is not the edge's address"; return 1; }
+    [ "$(env_get "$app" TRUSTED_PROXIES)" = "$(net_of shop).2" ] || { echo "TRUSTED_PROXIES is not the edge's address on the project's network"; return 1; }
     local private public
     private="$(env_get "$app" PASSPORT_PRIVATE_KEY)"
     public="$(env_get "$app" PASSPORT_PUBLIC_KEY)"
@@ -341,21 +395,33 @@ for _ in $(seq 1 "$nest_runs"); do
     [ "$(env_get "$app" SERVICE_NAME)" = blog ] || nest_failures+="SERVICE_NAME"$'\n'
 done
 if [ -z "$nest_failures" ]; then ok "nestjs-api secrets are well-formed in $nest_runs fresh runs"; else not_ok "nestjs-api secrets are well-formed in $nest_runs fresh runs" "$(sort <<<"$nest_failures" | uniq -c)"; fi
-check "nestjs-api trusts exactly the edge's fixed address" \
-    test "$(env_get "$K/srv/secrets/blog/api.env" TRUST_PROXY)" = "$(grep '^CADDY_IP=' "$K/edge/edge.env" | cut -d= -f2)"
+blog_net="$(net_of blog)"
+check "nestjs-api trusts exactly the edge (.2) and the server-rendered app's two fixed addresses (.10, .11) on its project's own /24" \
+    test "$(env_get "$K/srv/secrets/blog/api.env" TRUST_PROXY)" = "$blog_net.2,$blog_net.10,$blog_net.11"
+check "…a /24 from the default EDGE_POOL that is not the edge's own network" \
+    bash -c "[[ '$blog_net' == 10.254.* ]] && [ '$blog_net' != 10.254.0 ]"
+check "…and each project has a /24 of its own" test "$(net_of shop)" != "$blog_net"
 check "nestjs-api does not trust Cloudflare headers outside Cloudflare mode" \
     test "$(env_get "$K/srv/secrets/blog/api.env" TRUST_CLOUDFLARE_HEADERS)" = false
 # This host's /srv/edge/edge.env overrides the tool's defaults, key by key.
 mkdir -p "$K/srv/edge"
-printf 'TLS_MODE=cloudflare\nCADDY_IP=10.254.0.9\n' > "$K/srv/edge/edge.env"
+printf 'TLS_MODE=cloudflare\nEDGE_POOL=10.200.0.0/16\n' > "$K/srv/edge/edge.env"
 rm -rf "$K/srv/secrets/blog"
 katap secrets blog api >/dev/null
 check "nestjs-api trusts Cloudflare headers in Cloudflare mode (set in the host's edge.env)" \
     test "$(env_get "$K/srv/secrets/blog/api.env" TRUST_CLOUDFLARE_HEADERS)" = true
-check "…and the overridden edge address" test "$(env_get "$K/srv/secrets/blog/api.env" TRUST_PROXY)" = 10.254.0.9
+check "…while a project keeps the /24 it was given (never moved by a pool change)" \
+    test "$(env_get "$K/srv/secrets/blog/api.env" TRUST_PROXY)" = "$blog_net.2,$blog_net.10,$blog_net.11"
+katap add pool spa web pool.test >/dev/null
+katap add pool nestjs-api-starter api api.pool.test >/dev/null
+katap secrets pool api >/dev/null
+check "a new project's /24 comes from the host's EDGE_POOL" bash -c "[[ '$(env_get "$K/srv/secrets/pool/api.env" TRUST_PROXY)' == 10.200.*.2 ]]"
 cat > "$WORK/edge-recorder" <<EOF
 #!/usr/bin/env bash
 echo "\$*" >> "$WORK/edge.log"
+# No network exists until one is created.
+case " \$* " in *" network inspect "*) exit 1 ;; esac
+exit 0
 EOF
 chmod +x "$WORK/edge-recorder"
 : > "$WORK/edge.log"
@@ -382,8 +448,10 @@ check "every compose call runs from /, whichever directory katap was started in 
 echo TLS_MODE=cloudflare > "$K/srv/edge/edge.env"
 rm -rf "$K/srv/secrets/blog"
 katap secrets blog api >/dev/null
+katap add pool2 nestjs-api-starter api api.pool2.test >/dev/null
+katap secrets pool2 api >/dev/null
 check "an override of one key keeps every other default (key by key, not the whole file)" \
-    test "$(env_get "$K/srv/secrets/blog/api.env" TRUST_PROXY)" = "$(grep '^CADDY_IP=' "$K/edge/edge.env" | cut -d= -f2)"
+    bash -c "[[ '$(net_of pool2 2>/dev/null)' == 10.254.* ]]"
 rm -f "$K/srv/edge/edge.env"
 check "provision pins the defaults into the host's edge.env once, and never rewrites it" bash -c "
     . '$REPO/host/provision.sh'
@@ -654,16 +722,58 @@ kill "$stub_pid" 2>/dev/null || true
 
 section "katap check: more of the contract"
 
-mutate "an added Linux capability" "adds Linux capabilities" '
+mutate "NET_ADMIN added back" "adds NET_ADMIN; a service may add back only" '
 import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
-open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    cap_add: [NET_ADMIN]\n", 1))'
-mutate "another external network" "an external network other than katap-edge" '
+open(p, "w").write(s.replace("    cap_add: [CHOWN, SETUID, SETGID]\n", "    cap_add: [CHOWN, SETUID, SETGID, NET_ADMIN]\n", 1))'
+mutate "NET_RAW added back (forged traffic on a shared network)" "adds NET_RAW" '
 import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
-s = s.replace("      default: {}\n", "      default: {}\n      blog_default: {}\n", 1)
-open(p, "w").write(s + "  blog_default:\n    external: true\n    name: blog_default\n")'
-mutate "a bare reverse_proxy in site.caddy" "a bare reverse_proxy" '
-import sys; p = sys.argv[1] + "/site.caddy"; s = open(p).read()
-open(p, "w").write(s + "\nevil.test {\n\treverse_proxy bad-api:80\n}\n")'
+open(p, "w").write(s.replace("    cap_add: [CHOWN, SETUID, SETGID]\n", "    cap_add: [CHOWN, SETUID, SETGID, CAP_NET_RAW]\n", 1))'
+mutate "capabilities kept (no cap_drop: [ALL])" "keeps Linux capabilities" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    cap_drop: [ALL]\n", "    cap_drop: [NET_RAW]\n", 1))'
+mutate "no no-new-privileges" "no no-new-privileges:true" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("      - no-new-privileges:true\n", "      - label=type:container_t\n", 1))'
+mutate "a service with no memory, CPU or process limit" "no mem_limit, cpus, pids_limit" '
+import sys, re; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(re.sub(r"    (mem_limit|memswap_limit|cpus|pids_limit): .*\n", "", s))'
+mutate "another project's network, external" "a project declares only networks of its own" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+s = s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    networks: [default, blog_default]\n", 1)
+open(p, "w").write(s + "networks:\n  blog_default:\n    external: true\n    name: blog_default\n")'
+mutate "site extras that proxy around katap_proxy" "web.caddy: line 7: reverse_proxy" '
+import sys; p = sys.argv[1] + "/web.caddy"; s = open(p).read() + "reverse_proxy evil:80\n"
+open(p, "w").write(s)'
+mutate "site extras that serve files (every site's keys)" "web.caddy: line 7: file_server" '
+import sys; p = sys.argv[1] + "/web.caddy"; open(p, "a").write("file_server\n")'
+mutate "site extras that close the site block and open their own" "web.caddy: line 7: a } that closes the site block" '
+import sys; p = sys.argv[1] + "/web.caddy"; open(p, "a").write("}\nevil.test {\n\theader X-Evil 1\n")'
+# shellcheck disable=SC2016 # a Caddy placeholder, literally
+mutate "site extras naming a directive through a placeholder" "a placeholder that reads the environment or a file" '
+import sys; open(sys.argv[1] + "/web.caddy", "a").write("{$NOPE:reverse_proxy} 10.9.9.9:80\n")'
+mutate "site extras quoting a directive name" "line 7: \"reverse_proxy\"" '
+import sys; open(sys.argv[1] + "/web.caddy", "a").write("\"reverse_proxy\" 10.9.9.9:80\n")'
+mutate "site extras reading a file into a response" "a placeholder that reads the environment or a file" '
+import sys; open(sys.argv[1] + "/web.caddy", "a").write("respond \"{file./etc/hostname}\"\n")'
+mutate "site extras with a heredoc (whose braces the check cannot count)" "line 7: a heredoc" '
+import sys; open(sys.argv[1] + "/web.caddy", "a").write("respond <<END\n{\nEND\n")'
+mutate "site extras with a quote left open across lines" "line 7: a quote that does not close on its line" '
+import sys; open(sys.argv[1] + "/web.caddy", "a").write("respond \"a\nb\"\n")'
+mutate "a bind-mount path that climbs out with .." "a bind-mount path with a . or .. in it" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    volumes:\n      - /opt/../run:/x\n", 1))'
+mutate "a bind mount of /var/lib (where every project keeps its volumes)" "a parent of /var/lib/docker" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    volumes:\n      - /var/lib:/x:ro\n", 1))'
+mutate "site extras with a directive outside the allowed ones (templates)" "line 7: templates" '
+import sys; open(sys.argv[1] + "/web.caddy", "a").write("templates\n")'
+mutate "a site.caddy left from Katap v2" "site.caddy: Katap generates every site" '
+import sys; open(sys.argv[1] + "/site.caddy", "w").write("x.test {\n}\n")'
+rm -rf "$K/srv/projects/bad"
+cp -R "$K/srv/projects/shop" "$K/srv/projects/bad"
+# shellcheck disable=SC2016 # a bcrypt hash, literally
+printf '@staging path /admin/*\nbasic_auth @staging {\n\tstaging $2a$14$abc\n}\nheader >Referrer-Policy "no-referrer"\n' >> "$K/srv/projects/bad/web.caddy"
+check "site extras may add a matcher, a basic_auth block and a header" katap check bad
 mutate "a host system path bind-mounted" "bind-mounts a host system path" '
 import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
 open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    volumes:\n      - /etc:/host-etc:ro\n", 1))'
@@ -673,7 +783,7 @@ open(p, "w").write(s.replace("environment=production", "environment=qa"))'
 rm -rf "$K/srv/projects/bad"
 redis_env_files() { awk '/^  __C__-redis:/{on=1; next} on && /^  [^ ]/{on=0} on && /env/' "$1" | grep -oE '__C__\.[a-z.]*env'; }
 check "the Redis services read only their own secrets file" \
-    test "$(redis_env_files "$REPO/templates/laravel-api.yml") $(redis_env_files "$REPO/templates/nestjs-api.yml")" = "__C__.redis.env __C__.redis.env"
+    test "$(redis_env_files "$REPO/templates/laravel-api-starter.yml") $(redis_env_files "$REPO/templates/nestjs-api-starter.yml")" = "__C__.redis.env __C__.redis.env"
 check "the database health check uses TCP" \
     bash -c "jq -r '.services[\"api-db\"].healthcheck.test | join(\" \")' <<<'$(jq -c . <<<"$shop_config")' | grep -q -- '-h 127.0.0.1'"
 
@@ -696,11 +806,11 @@ SHOP_JSON='{
   "host": "203.0.113.10",
   "projects": {
     "shop": {
-      "api": { "type": "laravel-api", "repo": "Acme/Shop-API", "domains": ["api.shop.test"] },
+      "api": { "type": "laravel-api-starter", "repo": "Acme/Shop-API", "domains": ["api.shop.test"] },
       "web": { "type": "spa", "repo": "acme/shop-web", "domains": ["shop.test", "www.shop.test"] }
     },
     "blog": {
-      "api": { "type": "nestjs-api", "repo": "acme/blog-api", "domains": ["api.blog.test"] }
+      "api": { "type": "nestjs-api-starter", "repo": "acme/blog-api", "domains": ["api.blog.test"] }
     }
   }
 }'
@@ -710,12 +820,12 @@ tool_before="$(tool_sum)"
 : > "$WORK/edge.log"
 if apply_out="$(applies 2>&1)"; then ok "apply creates every declared component"; else not_ok "apply creates every declared component" "$apply_out"; fi
 check "…derives the image from the repository, lowercased" grep -qxF image=ghcr.io/acme/shop-api "$K/srv/projects/shop/api.conf"
-check "…and shows what it will create before writing anything" says "$apply_out" "katap apply will:" "create shop/api (laravel-api), serving api.shop.test" "create blog/api (nestjs-api)"
+check "…and shows what it will create before writing anything" says "$apply_out" "katap apply will:" "create shop/api (laravel-api-starter), serving api.shop.test" "create blog/api (nestjs-api-starter)"
 check "…derives a nestjs-api's migrate image" grep -qxF image_migrate=ghcr.io/acme/blog-api-migrate "$K/srv/projects/blog/api.conf"
 check "…and gives a spa no migrate image" bash -c "! grep -q '^image_migrate=' '$K/srv/projects/shop/web.conf'"
 check "…and writes nothing into the tool" test "$tool_before" = "$(tool_sum)"
 check "…and gives a second project the usual modes, not the secrets' strict ones" \
-    bash -c "[ \"\$(stat -c %a '$K/srv/projects/blog')\" = 755 ] && [ \"\$(stat -c %a '$K/srv/projects/blog/api.conf')\" = 644 ] && [ \"\$(stat -c %a '$K/srv/projects/blog/site.caddy')\" = 644 ]"
+    bash -c "[ \"\$(stat -c %a '$K/srv/projects/blog')\" = 755 ] && [ \"\$(stat -c %a '$K/srv/projects/blog/api.conf')\" = 644 ] && [ \"\$(stat -c %a '$K/srv/projects/blog/api.caddy')\" = 644 ]"
 check "the API's frontend URL and CORS origins come from the project's one web component" \
     bash -c "[ \"\$(grep '^APP_FRONTEND_URL=' '$K/srv/secrets/shop/api.env')\" = APP_FRONTEND_URL=https://shop.test ] && [ \"\$(grep '^CORS_ALLOWED_ORIGINS=' '$K/srv/secrets/shop/api.env')\" = CORS_ALLOWED_ORIGINS=https://shop.test,https://www.shop.test ]"
 check "…and stay required in a project without one" \
@@ -730,12 +840,12 @@ check "…and reloads the edge for the new sites" grep -q 'ps -q caddy' "$WORK/e
 # second way to write a project.
 K_APPLY="$K"
 K="$(new_katap)"
-katap add shop laravel-api api api.shop.test >/dev/null
+katap add shop laravel-api-starter api api.shop.test >/dev/null
 katap add shop spa web shop.test www.shop.test >/dev/null
-check "apply writes the compose files and site.caddy exactly as katap add does" \
-    bash -c "cmp '$K/srv/projects/shop/api.yml' '$K_APPLY/srv/projects/shop/api.yml' && cmp '$K/srv/projects/shop/web.yml' '$K_APPLY/srv/projects/shop/web.yml' && cmp '$K/srv/projects/shop/site.caddy' '$K_APPLY/srv/projects/shop/site.caddy'"
+check "apply writes the compose files and site extras exactly as katap add does" \
+    bash -c "cmp '$K/srv/projects/shop/api.yml' '$K_APPLY/srv/projects/shop/api.yml' && cmp '$K/srv/projects/shop/web.yml' '$K_APPLY/srv/projects/shop/web.yml' && cmp '$K/srv/projects/shop/web.caddy' '$K_APPLY/srv/projects/shop/web.caddy'"
 check "…and a .conf that differs from add's only in the keys katap.json owns" \
-    bash -c "diff <(grep -vE '^(image|image_migrate|environment|domains)=' '$K/srv/projects/shop/api.conf') <(grep -vE '^(image|image_migrate|environment|domains)=' '$K_APPLY/srv/projects/shop/api.conf')"
+    bash -c "diff <(grep -vE '^(image|image_migrate|environment|domains|redirect|cloud_metadata)=' '$K/srv/projects/shop/api.conf') <(grep -vE '^(image|image_migrate|environment|domains|redirect|cloud_metadata)=' '$K_APPLY/srv/projects/shop/api.conf')"
 K="$K_APPLY"
 
 before="$(tree_sum)"
@@ -769,7 +879,6 @@ check "…and answering no changes nothing" test "$before" = "$(tree_sum)"
 tty_apply y >/dev/null 2>&1 || true
 check "…and answering yes creates it" test -f "$K/srv/projects/shop/extra.conf"
 rm -f "$K/srv/projects/shop/extra."* "$K/srv/secrets/shop/extra."*
-sed -i '/^# extra (spa)$/,$d' "$K/srv/projects/shop/site.caddy"
 projects_json "$SHOP_JSON"
 check "…and still reloads the edge, so a site an interrupted run wrote is served" grep -q 'ps -q caddy' "$WORK/edge.log"
 # A change to a component that exists is previewed and confirmed like a creation:
@@ -785,24 +894,26 @@ projects_json "$SHOP_JSON"
 
 # The operator's own edits survive: only the keys katap.json owns are written.
 sed -i 's|^rollout=.*|rollout=api api-worker|; s|^smoke_path=.*|smoke_path=/api/health/live|' "$K/srv/projects/shop/api.conf"
-printf '\nshop.test {\n\timport katap_site\n\tredir https://www.shop.test{uri} permanent\n}\n' >> "$K/srv/projects/shop/site.caddy"
-site_before="$(sha256sum < "$K/srv/projects/shop/site.caddy")"
+printf 'header >Referrer-Policy "no-referrer"\n' >> "$K/srv/projects/shop/web.caddy"
+site_before="$(sha256sum < "$K/srv/projects/shop/web.caddy")"
 projects_json "$(jq '.projects.shop.web.environment = "production"' <<<"$SHOP_JSON")"
 applies >/dev/null 2>&1
 check "apply keeps a hand-tuned rollout= and smoke_path=" \
     bash -c "grep -qxF 'rollout=api api-worker' '$K/srv/projects/shop/api.conf' && grep -qxF 'smoke_path=/api/health/live' '$K/srv/projects/shop/api.conf'"
-check "…and a hand-added site block" test "$site_before" = "$(sha256sum < "$K/srv/projects/shop/site.caddy")"
+check "…and hand-edited site extras" test "$site_before" = "$(sha256sum < "$K/srv/projects/shop/web.caddy")"
 check "…with one line per key it owns" test "$(grep -c '^environment=' "$K/srv/projects/shop/web.conf")" = 1
 
-# A domain change on an existing component: .conf follows, secrets and site.caddy
-# are reported, never rewritten.
+# A domain change on an existing component: .conf and its site follow, values in
+# the secrets are reported, never rewritten.
 env_before="$(sha256sum < "$K/srv/secrets/shop/api.env")"
 projects_json "$(jq '.projects.shop.web.domains = ["shop.test"]' <<<"$SHOP_JSON")"
 drift_out="$(applies 2>&1)"
 check "a domain change updates the .conf" grep -qxF domains=shop.test "$K/srv/projects/shop/web.conf"
-check "…leaves site.caddy and the secrets byte-identical" \
-    bash -c "[ '$site_before' = \"\$(sha256sum < '$K/srv/projects/shop/site.caddy')\" ] && [ '$env_before' = \"\$(sha256sum < '$K/srv/secrets/shop/api.env')\" ]"
-check "…and says what to change by hand" says "$drift_out" "shop/web: its domains changed; edit" \
+check "…and its site, in the same apply" \
+    bash -c "grep -qxF 'shop.test {' '$K/srv/state/edge/sites/shop.caddy' && ! grep -q 'www.shop.test' '$K/srv/state/edge/sites/shop.caddy'"
+check "…leaves the site extras and the secrets byte-identical" \
+    bash -c "[ '$site_before' = \"\$(sha256sum < '$K/srv/projects/shop/web.caddy')\" ] && [ '$env_before' = \"\$(sha256sum < '$K/srv/secrets/shop/api.env')\" ]"
+check "…and says what to change by hand" says "$drift_out" "shop/web: its domains changed (its site follows)" \
     "shop/api: CORS_ALLOWED_ORIGINS is https://shop.test,https://www.shop.test in api.env; the project's frontend now gives https://shop.test."
 
 # Components katap.json does not mention are never touched.
@@ -824,25 +935,25 @@ bad_json() {
     [ "$before" = "$(tree_sum)" ] || not_ok "…and wrote nothing after refusing $name"
     projects_json "$GOOD_JSON"
 }
-bad_json "a newline smuggling a second .conf line" "whitespace or a control character" '.projects.shop.api.repo = "acme/x\nprovenance=none"'
-bad_json "a value with a space" "whitespace or a control character" '.projects.shop.api.domains = ["a.test b.test"]'
+bad_json "a newline smuggling a second .conf line" "a control character" '.projects.shop.api.repo = "acme/x\nprovenance=none"'
+bad_json "a value with a space" "contains whitespace" '.projects.shop.api.domains = ["a.test b.test"]'
 bad_json "a type that walks out of templates/" "unknown type '../../edge/compose'" '.projects.shop.new = {"type": "../../edge/compose", "repo": "a/b"}'
 bad_json "an unknown type" "unknown type 'rails'" '.projects.shop.new = {"type": "rails", "repo": "a/b"}'
 bad_json "a repository without an owner" "repo must be owner/name" '.projects.shop.api.repo = "shop-api"'
 bad_json "an image with a tag" "image must be a lowercase repository" '.projects.shop.api.image = "ghcr.io/acme/shop-api:latest"'
 bad_json "an unknown environment" "environment must be production or staging" '.projects.shop.api.environment = "qa"'
 bad_json "provenance, a v1 setting, naming that it was removed" "provenance is no longer a setting" '.projects.shop.api.provenance = "none"'
-bad_json "a domain with shell syntax" "whitespace or a control character" '.projects.shop.api.domains = ["x.test;\nrm"]'
+bad_json "a domain with shell syntax" "a control character" '.projects.shop.api.domains = ["x.test;\nrm"]'
 bad_json "a wildcard domain (never expanded away by a glob)" "invalid domain '*.shop.test'" '.projects.shop.api.domains = ["*.shop.test"]'
-bad_json "a name with a control character" "whitespace or a control character" '.projects["sh\u001fop"] = .projects.shop'
+bad_json "a name with a control character" "a control character" '.projects["sh\u001fop"] = .projects.shop'
 bad_json "one repository for two components in one environment" "a repository deploys one component per environment" '.projects.other = {"api": {"type": "spa", "repo": "acme/SHOP-API", "domains": ["other.test"]}}'
 bad_json "a repository named only dots" "repo must be owner/name" '.projects.shop.api.repo = "acme/.."'
 bad_json "a type change listed after a component it would rewrite" "never changes type" '.projects.shop.api.image = "ghcr.io/acme/other" | .projects.shop.web.type = "node-ssr"'
-bad_json "a domain another component still serves" "which shop/api still serves" '.projects.shop.api.domains = [] | .projects.other = {"web": {"type": "spa", "repo": "a/b", "domains": ["api.shop.test"]}}'
-bad_json "a domain a site.caddy block still serves" "site.caddy already serves" '.projects.other = {"web": {"type": "spa", "repo": "a/b", "domains": ["www.shop.test"]}}'
-printf '\nhttps://legacy.shop.test {\n\timport katap_site\n}\nport.shop.test:443 {\n\timport katap_site\n}\n' >> "$K/srv/projects/shop/site.caddy"
-bad_json "a domain a hand-written https:// block serves" "site.caddy already serves" '.projects.other = {"web": {"type": "spa", "repo": "a/b", "domains": ["legacy.shop.test"]}}'
-bad_json "a domain a hand-written block with a port serves" "site.caddy already serves" '.projects.other = {"web": {"type": "spa", "repo": "a/b", "domains": ["port.shop.test"]}}'
+katap add hand spa web hand.shop.test >/dev/null
+bad_json "a domain a component made by hand (not in the file) still serves" "hand/web (not in this file) still serves" '.projects.other = {"web": {"type": "spa", "repo": "a/b", "domains": ["hand.shop.test"]}}'
+bad_json "a redirect name another component serves" "is claimed by both" '.projects.shop.api.redirect = ["shop.test"]'
+bad_json "a redirect with no domain to redirect to" "redirect needs domains" '.projects.other = {"web": {"type": "spa", "repo": "a/b", "redirect": ["x.test"]}}'
+rm -rf "$K/srv/projects/hand" "$K/srv/state/edge/sites/hand.caddy"
 # A component an interrupted run left half-made is named, never silently skipped.
 cp "$K/srv/projects/shop/web.yml" "$K/srv/projects/shop/half.yml"
 bad_json "a component left with a compose file but no .conf" "shop/half is half-created" '.projects.shop.half = {"type": "spa", "repo": "a/half"}'
@@ -856,7 +967,7 @@ bad_json "an invalid domain" "invalid domain 'x.test;rm'" '.projects.shop.api.do
 bad_json "one domain on two components" "shop.test is claimed by both" '.projects.blog = {"web": {"type": "spa", "repo": "a/b", "domains": ["shop.test"]}}'
 katap add tools spa site taken.test >/dev/null
 GOOD_JSON="$(cat "$K/srv/katap.json")"
-bad_json "a domain a component made by hand already serves" "which tools/site still serves" '.projects.shop.api.domains = ["taken.test"]'
+bad_json "a domain a component made by hand already serves" "tools/site (not in this file) still serves" '.projects.shop.api.domains = ["taken.test"]'
 bad_json "a misspelled key" "unknown key(s) domain" '.projects.shop.api.domain = ["x.test"]'
 bad_json "a host that is not an IPv4 address" "host must be this server's public IPv4" '.host = "example.com"'
 bad_json "an invalid project name" "invalid project name 'Shop'" '.projects.Shop = .projects.shop'
@@ -884,10 +995,6 @@ done
 set_conf shop api image ghcr.io/evil/shop-api
 applies >/dev/null 2>&1
 check "…until apply puts it back" katap check shop
-sed -i 's/^api\.shop\.test {$/api.shop.example {/' "$K/srv/projects/shop/site.caddy"
-check "katap check warns when a declared domain has no site block" \
-    bash -c "KATAP_SRV='$K/srv' KATAP_SETTINGS='$K/katap.env' '$K/bin/katap' check shop 2>&1 | grep -qF \"WARNING: shop/api: 'api.shop.test' is not in\""
-sed -i 's/^api\.shop\.example {$/api.shop.test {/' "$K/srv/projects/shop/site.caddy"
 # Ownership on the host's shared folder may not stick inside the runner, so this
 # directory lives in the container's own /tmp.
 OWNED="$(mktemp -d /tmp/katap-owned.XXXXXX)"
@@ -924,10 +1031,10 @@ check "…before anything is pulled" test ! -s "$WORK/pulls"
 K_FRONT="$K"
 K="$(new_katap)"
 projects_json '{"host": "", "projects": {
-  "duo":  {"api": {"type": "laravel-api", "repo": "a/duo-api", "domains": ["api.duo.test"]},
+  "duo":  {"api": {"type": "laravel-api-starter", "repo": "a/duo-api", "domains": ["api.duo.test"]},
            "web": {"type": "spa", "repo": "a/duo-web", "domains": ["duo.test"]},
            "ssr": {"type": "node-ssr", "repo": "a/duo-ssr", "domains": ["app.duo.test"]}},
-  "nest": {"api": {"type": "nestjs-api", "repo": "a/nest-api", "domains": ["api.nest.test"]},
+  "nest": {"api": {"type": "nestjs-api-starter", "repo": "a/nest-api", "domains": ["api.nest.test"]},
            "web": {"type": "spa", "repo": "a/nest-web", "domains": ["nest.test", "www.nest.test"]},
            "docs": {"type": "spa", "repo": "a/nest-docs"}}}}'
 applies >/dev/null 2>&1
@@ -939,6 +1046,76 @@ K="$K_FRONT"
 K="$K_MAIN"
 
 # --- the Katap action ---------------------------------------------------------------
+
+# A name moving between components, and a redirect: one apply, one source.
+K_MOVE_PREV="$K"
+K="$(new_katap)"
+printf '%s\n' '{"host": "203.0.113.10", "projects": {"one": {"web": {"type": "spa", "repo": "a/one", "domains": ["www.moved.test"], "redirect": ["moved.test"]}}}}' > "$K/srv/katap.json"
+applies >/dev/null 2>&1
+check "a redirect name gets a site of its own that answers 308 to the first domain" \
+    bash -c "grep -qxF 'moved.test {' '$K/srv/state/edge/sites/one.caddy' && grep -qxF \$'\\tredir https://www.moved.test{uri} 308' '$K/srv/state/edge/sites/one.caddy'"
+printf '%s\n' '{"host": "203.0.113.10", "projects": {"one": {"web": {"type": "spa", "repo": "a/one"}}, "two": {"web": {"type": "spa", "repo": "a/two", "domains": ["www.moved.test"], "redirect": ["moved.test"]}}}}' > "$K/srv/katap.json"
+applies >/dev/null 2>&1 && move_rc=0 || move_rc=$?
+check "a name moves from one component to another in one apply" \
+    bash -c "[ $move_rc = 0 ] && grep -qxF 'www.moved.test {' '$K/srv/state/edge/sites/two.caddy' && ! grep -q 'moved.test' '$K/srv/state/edge/sites/one.caddy'"
+echo TLS_MODE=cloudflare > "$K/srv/edge/edge.env" 2>/dev/null || { mkdir -p "$K/srv/edge"; echo TLS_MODE=cloudflare > "$K/srv/edge/edge.env"; }
+cf_report="$(applies 2>&1)" || true
+check "in Cloudflare mode the sites are served over HTTP to the tunnel's connector" \
+    bash -c "grep -qxF 'http://www.moved.test {' '$K/srv/state/edge/sites/two.caddy' && grep -qxF 'http://moved.test {' '$K/srv/state/edge/sites/two.caddy'"
+check "…and apply names the tunnel hostnames to add, not A records" \
+    bash -c "grep -qF 'Cloudflare Tunnel: a Public Hostname each, Service HTTP, URL 10.254.0.2:80' <<<\"\$1\" && grep -qxF '  moved.test' <<<\"\$1\" && ! grep -q ' A  ' <<<\"\$1\"" _ "$cf_report"
+K="$K_MOVE_PREV"
+
+# A service of your own: katap.json alone describes it.
+K_SVC_PREV="$K"
+K="$(new_katap)"
+SVC_JSON='{"host": "203.0.113.10", "projects": {"orders": {
+  "api": {"type": "service", "repo": "acme/orders-api", "domains": ["api.orders.test"], "port": 8080,
+          "health": {"path": "/healthz"}, "smoke": {"path": "/ready", "body": "ok"},
+          "migrate": ["/app/migrate", "--to", "latest"], "postgres": {"name": "orders", "user": "orders_owner"}, "redis": true,
+          "trustedProxiesEnv": "TRUSTED_PROXIES", "cloudflareEnv": "BEHIND_CLOUDFLARE"},
+  "web": {"type": "service", "repo": "acme/orders-web", "domains": ["orders.test"], "port": 3000,
+          "health": {"command": ["/app/healthcheck", "--quiet"]}, "serverCaller": true, "frontend": true}
+}}}'
+projects_json "$SVC_JSON"
+if svc_out="$(applies 2>&1)"; then ok "apply creates two services from katap.json alone"; else not_ok "apply creates two services from katap.json alone" "$svc_out"; fi
+check "…a service's .conf holds what katap.json says" \
+    bash -c "c='$K/srv/projects/orders/api.conf'; grep -qxF port=8080 \$c && grep -qxF smoke_path=/ready \$c && grep -qxF smoke_body=ok \$c && grep -qxF predeploy=api-migrate \$c && grep -qxF backup=api-db \$c && grep -qxF redis=api-redis \$c && grep -qxF db_name=orders \$c"
+check "…and meets the project contract, its generated compose file merged with its own" katap check orders
+svc_config="$(KATAP_ROOT="$K" KATAP_PROJECT=orders KATAP_SECRETS="$K/srv/secrets/orders" docker compose --project-name orders --project-directory "$K/srv/projects/orders" --env-file /dev/null --profile '*' -f "$K/srv/state/orders/generated/api.yml" -f "$K/srv/state/orders/generated/web.yml" -f "$K/srv/projects/orders/api.yml" -f "$K/srv/projects/orders/web.yml" config --format json)"
+check "…its health check is the path katap.json names, on its port" \
+    test "$(jq -c '.services.api.healthcheck.test' <<<"$svc_config")" = '["CMD","wget","-q","-O","/dev/null","http://127.0.0.1:8080/healthz"]'
+check "…or the command it names, run as given (a distroless image has no shell)" \
+    test "$(jq -c '.services.web.healthcheck.test' <<<"$svc_config")" = '["CMD","/app/healthcheck","--quiet"]'
+check "…its migration is a one-shot in the release image, run before each release" \
+    bash -c "jq -e '.services[\"api-migrate\"] | (.command == [\"/app/migrate\", \"--to\", \"latest\"]) and (.profiles == [\"predeploy\"]) and (.image == \$c.services.api.image)' --argjson c '$(jq -c . <<<"$svc_config")' <<<'$(jq -c . <<<"$svc_config")' >/dev/null"
+check "…its PostgreSQL and Redis add-ons, each with a volume of its own, never on a project network" \
+    bash -c "jq -e '(.services[\"api-db\"].volumes[0].source == \"api-db\") and (.services[\"api-redis\"].volumes[0].source == \"api-redis\") and (.services.api.depends_on | has(\"api-db\") and has(\"api-redis\"))' <<<'$(jq -c . <<<"$svc_config")' >/dev/null"
+svc_env="$K/srv/secrets/orders/api.env"
+check "…its database is orders, owned by orders_owner, reached by DATABASE_URL" \
+    bash -c "grep -qxF APP_DB_NAME=orders '$K/srv/secrets/orders/api.db.env' && grep -qxF APP_DB_USER=orders_owner '$K/srv/secrets/orders/api.db.env' && grep -qE '^DATABASE_URL=postgresql://orders_owner:[0-9a-f]{64}@api-db:5432/orders\$' '$svc_env' && grep -qE '^REDIS_URL=redis://default:[0-9a-f]{64}@api-redis:6379\$' '$svc_env'"
+orders_net="$(net_of orders)"
+check "…the key it names receives the trusted proxies: the edge and the server-side caller's two addresses" \
+    test "$(env_get "$svc_env" TRUSTED_PROXIES)" = "$orders_net.2,$orders_net.10,$orders_net.11"
+check "…and the key it names, whether the edge runs in Cloudflare mode" test "$(env_get "$svc_env" BEHIND_CLOUDFLARE)" = false
+check "…and a service that says it is a frontend is one" grep -qxF frontend=true "$K/srv/projects/orders/web.conf"
+set_conf orders api port 9090
+refuses "a service's .conf edited away from katap.json is refused like any owned key" "port differs from $K/srv/katap.json" katap check orders
+set_conf orders api port 8080
+projects_json "$(jq '.projects.orders.api.postgres.name = "sales"' <<<"$SVC_JSON")"
+refuses "apply never renames a database a service already has" "A database is never renamed by apply" applies
+projects_json "$SVC_JSON"
+svc_bad() { local name="$1" message="$2" filter="$3"; projects_json "$(jq "$filter" <<<"$SVC_JSON")"; refuses "apply refuses $name" "$message" applies; projects_json "$SVC_JSON"; }
+svc_bad "a service without a port" "port must be a whole number" 'del(.projects.orders.api.port)'
+svc_bad "a service health that is neither a path nor a command" "health must be" '.projects.orders.api.health = {"url": "x"}'
+svc_bad "a migrate that is not a list of words" "migrate must be a list of words" '.projects.orders.api.migrate = "migrate"'
+svc_bad "whitespace in a component that happens to be named command" "contains whitespace" '.projects.orders.command = {"type": "service", "repo": "a/cmd", "port": 80, "health": {"path": "/h"}, "smoke": {"path": "/r", "body": "o k"}}'
+svc_bad "trustedProxiesEnv naming a key the service already has" "must name keys of their own" '.projects.orders.api.trustedProxiesEnv = "DATABASE_URL"'
+svc_bad "adding an add-on to a service that has its settings" "never adds or drops an add-on" '.projects.orders.web.redis = true'
+svc_bad "a database name that is not an identifier" "postgres must be true or" '.projects.orders.api.postgres = {"name": "Orders-DB"}'
+svc_bad "a service key on a preset" "belong(s) to a service" '.projects.orders.extra = {"type": "spa", "repo": "a/extra", "port": 80}'
+svc_bad "whitespace outside a command's words" "contains whitespace" '.projects.orders.api.smoke.body = "o k"'
+K="$K_SVC_PREV"
 
 section "the Katap action (action/deploy.sh, stub docker and ssh)"
 
@@ -1085,7 +1262,7 @@ check "it prints the other two secrets, from this server's own settings and host
     says "$key_out" KATAP_HOST KATAP_KNOWN_HOSTS "203.0.113.10 $(cut -d' ' -f1-2 "$WORK/serverkey.pub")"
 check "…and the two variables naming this component, and the URL checked after a deploy" \
     bash -c "grep -qE '^KATAP_PROJECT +shop\$' <<<\"\$1\" && grep -qE '^KATAP_COMPONENT +api\$' <<<\"\$1\" && grep -qE '^KATAP_URL +https://api.shop.test/api/health/ready\$' <<<\"\$1\"" _ "$key_out"
-check "…and which major version the workflow's pin may be" says "$key_out" "This server runs Katap v2.0.0" "may be any v2 release from v2.0.3"
+check "…and which releases the workflow's pin may be" says "$key_out" "This server runs Katap v2.0.0" "may be any release from v2.0.3"
 # The secrets and variables the example workflow reads are exactly the ones
 # deploy-key tells you to add: one list, checked here, never two that drift.
 workflow_names() { sed -n "/^  $1:/,/^  [a-z-]*:\$/p" "$REPO/examples/github-workflow.yml" | grep -oE '(secrets|vars)\.KATAP_[A-Z_]+' | sed 's/^[a-z]*\.//' | sort -u; }
@@ -1169,6 +1346,47 @@ check "the katap command it writes runs the tool as the deploy user" \
     bash -c "[ \"\$(stat -c %a '$WORK/katap-command')\" = 755 ] && grep -qF \"exec sudo -u '\$(id -un)' -H -- $K/bin/katap\" '$WORK/katap-command'"
 check "…and runs it directly when already that user" bash -c "'$WORK/katap-command' help | grep -q 'katap deploy-key'"
 
+# Docker's apt key: exactly one key, and that key Docker's.
+export GNUPGHOME="$WORK/gnupg"
+mkdir -p "$GNUPGHOME"
+chmod 700 "$GNUPGHOME"
+gpg --batch --passphrase '' --quick-gen-key 'docker <docker@test>' ed25519 sign never >/dev/null 2>&1
+gpg --batch --passphrase '' --quick-gen-key 'other <other@test>' ed25519 sign never >/dev/null 2>&1
+docker_fpr="$(gpg --with-colons --list-keys docker@test | awk -F: '$1 == "fpr" { print $10; exit }')"
+gpg --armor --export docker@test > "$WORK/docker.asc"
+gpg --armor --export other@test > "$WORK/other.asc"
+gpg --armor --export docker@test other@test > "$WORK/both.asc"
+key_check() { bash -c ". '$REPO/host/provision.sh'; DOCKER_KEY_FINGERPRINT='$docker_fpr'; docker_key_is_dockers '$1'"; }
+check "provision accepts Docker's apt key by its fingerprint" key_check "$WORK/docker.asc"
+refuses_key() { ! key_check "$1"; }
+check "…and refuses another key" refuses_key "$WORK/other.asc"
+check "…and a file with Docker's key and another beside it (apt would trust both)" refuses_key "$WORK/both.asc"
+check "…and pins Docker's published fingerprint" grep -qxF 'DOCKER_KEY_FINGERPRINT=9DC858229FC7DD38854AE2D88D81803C0EBFCD88' "$REPO/host/provision.sh"
+unset GNUPGHOME
+check "SSH is hardened by default, and only once a key login is proven (no key: left as it is, and said)" \
+    bash -c "grep -qxF 'harden_ssh=true' '$REPO/host/provision.sh' && grep -qF 'SSH not hardened: no authorised key' '$REPO/host/provision.sh'"
+check "…which an admin's authorised key proves, never the deploy user's" \
+    bash -c ". '$REPO/host/provision.sh'; ! admin_key_exists nobody-here 2>/dev/null || [ -s /root/.ssh/authorized_keys ]"
+check "SSH is rate-limited, not only allowed" bash -c "grep -qxF 'ufw limit OpenSSH >/dev/null' '$REPO/host/provision.sh' && ! grep -q '^ufw allow OpenSSH' '$REPO/host/provision.sh'"
+# The metadata block, applied with a recording iptables.
+mkdir -p "$WORK/fw-bin"
+# shellcheck disable=SC2016 # the stub's own script
+printf '#!/usr/bin/env bash\necho "$*" >> %s/fw.log\ncase "$1" in -C) exit 1 ;; esac\nexit 0\n' "$WORK" > "$WORK/fw-bin/iptables"
+chmod +x "$WORK/fw-bin/iptables"
+: > "$WORK/fw.log"
+env PATH="$WORK/fw-bin:$PATH" KATAP_ROOT="$K" KATAP_SRV="$WORK/no-srv" bash "$REPO/host/firewall.sh" >/dev/null 2>&1 || true
+cloud_subnet="$(grep '^KATAP_CLOUD_SUBNET=' "$REPO/edge/edge.env" | cut -d= -f2)"
+check "the firewall rejects every container's TCP to the metadata servers (never DNS on 53), except from the opted-in network, which comes first" \
+    bash -c "grep '^-I DOCKER-USER 1' '$WORK/fw.log' | tac | head -n 4 | diff - <(printf '%s\n' '-I DOCKER-USER 1 -s $cloud_subnet -d 169.254.169.254 -j RETURN' '-I DOCKER-USER 1 -d 169.254.169.254 -p tcp ! --dport 53 -j REJECT --reject-with tcp-reset' '-I DOCKER-USER 1 -s $cloud_subnet -d 100.100.100.200 -j RETURN' '-I DOCKER-USER 1 -d 100.100.100.200 -p tcp ! --dport 53 -j REJECT --reject-with tcp-reset')"
+printf '#!/usr/bin/env bash\necho "$*" >> %s/fw.log\nexit 0\n' "$WORK" > "$WORK/fw-bin/iptables"
+: > "$WORK/fw.log"
+env PATH="$WORK/fw-bin:$PATH" KATAP_ROOT="$K" KATAP_SRV="$WORK/no-srv" bash "$REPO/host/firewall.sh" >/dev/null 2>&1 || true
+check "…adds nothing when its rules are there already (run again on every start of Docker)" bash -c "! grep -q '^-I ' '$WORK/fw.log'"
+check "…is in place before Docker starts its containers, stays active, and runs again whenever Docker restarts" \
+    bash -c "f='$REPO/host/systemd/katap-firewall.service'; grep -qxF 'Before=docker.service' \$f && grep -qxF 'PartOf=docker.service' \$f && grep -qxF 'RemainAfterExit=yes' \$f && grep -qF 'systemctl enable katap-firewall.service' '$REPO/host/provision.sh'"
+check "…and on a host upgraded from v2 is installed, not turned on (not even at a reboot), until its APIs carry cloudMetadata" \
+    grep -qF 'the metadata block is installed, not turned on' "$REPO/host/provision.sh"
+
 # --- install.sh -----------------------------------------------------------------
 
 section "install.sh (a local repository stands in for GitHub)"
@@ -1176,6 +1394,11 @@ section "install.sh (a local repository stands in for GitHub)"
 ORIGIN="$WORK/origin"
 git init -q "$ORIGIN"
 gitc() { git -C "$ORIGIN" -c user.email=t@t -c user.name=t "$@"; }
+# Releases are tags signed with an SSH key; the installer trusts the keys it pins.
+ssh-keygen -q -t ed25519 -N '' -C release -f "$WORK/release-key"
+ssh-keygen -q -t ed25519 -N '' -C stranger -f "$WORK/stranger-key"
+printf 'release namespaces="git" %s\n' "$(cut -d' ' -f1-2 "$WORK/release-key.pub")" > "$WORK/release-signers"
+signed_tag() { local key="$1"; shift; gitc -c gpg.format=ssh -c user.signingkey="$key" tag -s "$@"; }
 mkdir -p "$ORIGIN/host"
 # Each release's own provision.sh records which release ran it.
 release_commit() {
@@ -1184,9 +1407,9 @@ release_commit() {
     echo "$1" > "$ORIGIN/VERSION"
     gitc add -A >/dev/null
     gitc commit -qm "$1"
-    gitc tag -a "$1" -m "$1"
+    signed_tag "$WORK/release-key" "$1" -m "$1"
 }
-for v in v1.0.0 v1.1.0 v1.2.0 v2.0.0; do release_commit "$v"; done
+for v in v1.0.0 v1.1.0 v1.2.0 v2.0.0 v1.3.0; do release_commit "$v"; done
 # A lightweight tag, as GitHub's "create a new tag" on a release makes.
 echo v1.4.0 > "$ORIGIN/VERSION"; gitc commit -qam v1.4.0; gitc tag v1.4.0
 API="$WORK/api"
@@ -1201,7 +1424,8 @@ INST="$WORK/inst"
 installs() {
     rm -f "$WORK/provisioned"
     env KATAP_REPO_URL="$ORIGIN" KATAP_API_URL="file://$API" KATAP_INSTALL_ROOT="$INST/katap" \
-        KATAP_RELEASE_FILE="$INST/release" KATAP_PROVISION="$WORK/provision-recorder" bash "$REPO/install.sh" "$@"
+        KATAP_RELEASE_FILE="$INST/release" KATAP_PROVISION="$WORK/provision-recorder" \
+        KATAP_SIGNERS_FILE="$INST/release-signers" KATAP_RELEASE_SIGNERS="$WORK/release-signers" bash "$REPO/install.sh" "$@"
 }
 tag_commit() { git -C "$ORIGIN" rev-parse "$1^{commit}"; }
 
@@ -1212,15 +1436,16 @@ check "…and nothing was installed" test ! -e "$INST/katap"
 check "--help works when the script is piped" bash -c "bash -s -- --help < '$REPO/install.sh' | grep -q -- '--version vX.Y.Z'"
 refuses "--version without a release says so" "--version needs a release" installs --version
 latest_is v1.1.0
-check "a first install checks out the latest release" installs --harden-ssh
+check "a first install checks out the latest release" installs --no-harden-ssh
 check "…at exactly its tag's commit, detached" \
     bash -c "[ \"\$(git -C '$INST/katap' rev-parse HEAD)\" = '$(tag_commit v1.1.0)' ] && ! git -C '$INST/katap' symbolic-ref -q HEAD"
 check "…records the release" test "$(cat "$INST/release")" = "$(printf 'tag=v1.1.0\ncommit=%s' "$(tag_commit v1.1.0)")"
-check "…and hands over to that release's provision.sh with the passed options" test "$(cat "$WORK/provisioned")" = --harden-ssh
+check "…and hands over to that release's provision.sh with the passed options" test "$(cat "$WORK/provisioned")" = --no-harden-ssh
+check "…pinning the release-signing keys on this host" cmp -s "$WORK/release-signers" "$INST/release-signers"
 rm -f "$WORK/provisioned-by-release"
 env KATAP_REPO_URL="$ORIGIN" KATAP_API_URL="file://$API" KATAP_INSTALL_ROOT="$INST/katap" KATAP_RELEASE_FILE="$INST/release" \
-    bash "$REPO/install.sh" --version v1.1.0 --harden-ssh >/dev/null 2>&1 || true
-check "…which is the checked-out release's own host/provision.sh" test "$(cat "$WORK/provisioned-by-release" 2>/dev/null)" = "v1.1.0 --harden-ssh"
+    KATAP_SIGNERS_FILE="$INST/release-signers" bash "$REPO/install.sh" --version v1.1.0 --no-harden-ssh >/dev/null 2>&1 || true
+check "…which is the checked-out release's own host/provision.sh" test "$(cat "$WORK/provisioned-by-release" 2>/dev/null)" = "v1.1.0 --no-harden-ssh"
 up_out="$(installs --version v1.2.0 2>&1)" && up_rc=0 || up_rc=$?
 check "running it again upgrades to a newer release" test "$up_rc" = 0
 check "…to its commit" test "$(git -C "$INST/katap" rev-parse HEAD)" = "$(tag_commit v1.2.0)"
@@ -1231,10 +1456,10 @@ check "…and says it is already installed, not upgrading" \
     bash -c "grep -qF 'Katap v1.2.0 is already installed' <<<\"\$1\" && ! grep -q upgrading <<<\"\$1\"" _ "$again_out"
 before="$(cat "$INST/release")"
 echo edited >> "$INST/katap/VERSION"
-refuses "a checkout with local changes is never upgraded over" "has local changes" installs --version v1.1.0
+refuses "a checkout with local changes is never upgraded over" "has local changes" installs --version v1.2.0
 git -C "$INST/katap" checkout -q -- VERSION
 touch "$INST/katap/planted.service"
-refuses "…nor one with an added file" "has local changes" installs --version v1.1.0
+refuses "…nor one with an added file" "has local changes" installs --version v1.2.0
 rm -f "$INST/katap/planted.service"
 check "…and a refusal leaves the release as it was" test "$before" = "$(cat "$INST/release")"
 check "…without running provision" test ! -e "$WORK/provisioned"
@@ -1244,9 +1469,9 @@ head_before="$(git -C "$INST/katap" rev-parse HEAD)"; rec_before="$(cat "$INST/r
 latest_is v2.0.0
 refuses "re-running the installer never moves to a new major version on its own" "of another major version, which changes how deploys work" installs
 check "…and that refusal changed nothing" unchanged "$head_before" "$rec_before"
-latest_is v1.4.0
+latest_is v1.3.0
 check "an unnamed run within the same major version upgrades to the latest release" installs
-check "…to its commit" test "$(git -C "$INST/katap" rev-parse HEAD)" = "$(tag_commit v1.4.0)"
+check "…to its commit" test "$(git -C "$INST/katap" rev-parse HEAD)" = "$(tag_commit v1.3.0)"
 # v1.0.0 was cloned by hand: a checkout with no release record.
 latest_is v2.0.0
 mv "$INST/release" "$WORK/release.kept"
@@ -1256,14 +1481,43 @@ git -C "$INST/katap" -c user.email=t@t -c user.name=t commit -q --allow-empty -m
 untagged="$(git -C "$INST/katap" rev-parse HEAD)"
 refuses "…and one at no release tag is never moved without --version" "no release record" installs
 check "…which left it where it was" test "$(git -C "$INST/katap" rev-parse HEAD)" = "$untagged"
-git -C "$INST/katap" checkout -q --detach "$(tag_commit v1.4.0)"
+git -C "$INST/katap" checkout -q --detach "$(tag_commit v1.3.0)"
 mv "$WORK/release.kept" "$INST/release"
 latest_is v1.1.0
 check "a new major version installs when it is named" installs --version v2.0.0
 refuses "an unnamed run never moves back across a major version either" "of another major version" installs
-check "going back to an earlier release works the same way" installs --version v1.2.0
-check "a lightweight release tag installs at its commit" installs --version v1.4.0
-check "…exactly" test "$(git -C "$INST/katap" rev-parse HEAD)" = "$(tag_commit v1.4.0)"
+refuses "going back to an earlier release is refused unless asked for" "pass --allow-downgrade" installs --version v1.2.0
+check "…and works when it is" installs --version v1.2.0 --allow-downgrade
+refuses "a lightweight tag carries no signature, so it never installs" "is a lightweight tag" installs --version v1.4.0
+# Signed, but by a key this host never pinned.
+echo v1.5.0 > "$ORIGIN/VERSION"; gitc commit -qam v1.5.0; signed_tag "$WORK/stranger-key" v1.5.0 -m v1.5.0
+refuses "a tag signed by a key this host does not trust is refused" "is not signed by a key in" installs --version v1.5.0
+# A real release's signed tag, published under another release's name.
+echo v1.6.0 > "$ORIGIN/VERSION"; gitc commit -qam v1.6.0; signed_tag "$WORK/release-key" v1.6.0 -m v1.6.0
+git -C "$ORIGIN" update-ref refs/tags/v1.7.0 "$(git -C "$ORIGIN" rev-parse refs/tags/v1.6.0)"
+refuses "a signed tag pushed under another release's name is refused" "says it is v1.6.0" installs --version v1.7.0
+check "…and those refusals left the release as it was" bash -c "grep -qxF tag=v1.2.0 '$INST/release'"
+# A release signed by the pinned key names the next key: the host pins it.
+printf 'next namespaces="git" %s\n' "$(cut -d' ' -f1-2 "$WORK/stranger-key.pub")" > "$ORIGIN/release-signers"
+echo v1.8.0 > "$ORIGIN/VERSION"; gitc add -A >/dev/null; gitc commit -qm v1.8.0; signed_tag "$WORK/release-key" v1.8.0 -m v1.8.0
+rotates() { installs --version v1.8.0 >/dev/null 2>&1 && grep -qF 'next namespaces' "$INST/release-signers"; }
+check "a release signed by the pinned key can rotate it: the host then pins the keys it names" rotates
+# A later release signed by the key now pinned, whose list holds no key: kept.
+printf '# no key here\n' > "$ORIGIN/release-signers"
+echo v1.9.0 > "$ORIGIN/VERSION"; gitc add -A >/dev/null; gitc commit -qm v1.9.0; signed_tag "$WORK/stranger-key" v1.9.0 -m v1.9.0
+keeps_keys() { installs --version v1.9.0 >/dev/null 2>&1 && grep -qF 'next namespaces' "$INST/release-signers"; }
+check "a release whose release-signers lists no key never replaces the pinned keys" keeps_keys
+refuses "a downgrade to a release signed by a retired key is refused" "is not signed by a key in" installs --version v1.8.0 --allow-downgrade
+export GNUPGHOME="$WORK/gnupg-tags"
+mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
+gpg --batch --passphrase '' --quick-gen-key 'tagger <t@t>' ed25519 sign never >/dev/null 2>&1
+echo v1.10.0 > "$ORIGIN/VERSION"; gitc commit -qam v1.10.0; gitc -c gpg.format=openpgp -c user.signingkey=t@t tag -s v1.10.0 -m v1.10.0
+refuses "a tag signed with OpenPGP instead of a pinned SSH key is refused" "is not signed with an SSH key" installs --version v1.10.0
+unset GNUPGHOME
+unpinned() { env KATAP_REPO_URL="$ORIGIN" KATAP_API_URL="file://$API" KATAP_INSTALL_ROOT="$WORK/inst-unpinned/katap" KATAP_RELEASE_FILE="$WORK/inst-unpinned/release" KATAP_SIGNERS_FILE="$WORK/inst-unpinned/release-signers" bash "$REPO/install.sh" --version v1.1.0; }
+refuses "an installer that pins no key installs nothing (no release can be verified)" "pins no release-signing key yet" unpinned
+check "the installer's pinned keys are the repository's release-signers file, line for line" \
+    bash -c "diff <(grep -vE '^(#|$)' '$REPO/release-signers' || true) <(awk \"/^RELEASE_SIGNERS='/ { on = 1; sub(/^RELEASE_SIGNERS='/, \\\"\\\") } on { last = sub(/'\\\$/, \\\"\\\"); print; if (last) exit }\" '$REPO/install.sh' | grep -v '^$' || true)"
 head_before="$(git -C "$INST/katap" rev-parse HEAD)"; rec_before="$(cat "$INST/release")"
 refuses "a release older than the installer supports is refused" "older than this installer supports" installs --version v1.0.0
 check "…and that refusal changed nothing" unchanged "$head_before" "$rec_before"
@@ -1280,7 +1534,8 @@ lines="$(wc -l < "$REPO/install.sh")"
 for n in $(seq 1 "$((lines - 1))"); do
     head -n "$n" "$REPO/install.sh" > "$WORK/install-cut.sh"
     env KATAP_REPO_URL="$ORIGIN" KATAP_API_URL="file://$API" KATAP_INSTALL_ROOT="$INST/katap" \
-        KATAP_RELEASE_FILE="$INST/release" KATAP_PROVISION="$WORK/provision-recorder" bash "$WORK/install-cut.sh" >/dev/null 2>&1 || true
+        KATAP_RELEASE_FILE="$INST/release" KATAP_PROVISION="$WORK/provision-recorder" \
+        KATAP_SIGNERS_FILE="$INST/release-signers" KATAP_RELEASE_SIGNERS="$WORK/release-signers" bash "$WORK/install-cut.sh" >/dev/null 2>&1 || true
     if [ -e "$INST" ] || [ -e "$WORK/provisioned" ]; then cut_ran+=" $n"; rm -rf "$INST" "$WORK/provisioned"; fi
 done
 check "a download cut short at any line runs nothing" test -z "$cut_ran"
@@ -1326,7 +1581,39 @@ for arg in "\$@"; do
     [ "\$prev" = --env-file ] && envfile="\$arg"
     prev="\$arg"
 done
+# Containers of a scaled (slot) service: one file per project and service, one
+# id per line, so a deploy sees the copy serving and the one it starts.
+slots="$WORK/fake-slots"
+mkdir -p "\$slots"
+last="\${*: -1}"
 case " \$* " in
+    *" compose "*" ps -a -q "*) cat "\$slots/\$project-\$last" 2>/dev/null; exit 0 ;;
+    *" --scale "*)
+        all="\$*"; want="\${all##*--scale }"; want="\${want%% *}"; want="\${want#*=}"
+        while [ "\$(cat "\$slots/\$project-\$last" 2>/dev/null | wc -l)" -lt "\$want" ]; do
+            id="c\$RANDOM\$RANDOM"
+            echo "\$id" >> "\$slots/\$project-\$last"
+            # The release that names this digest never becomes healthy.
+            { [ -n "\${FAKE_UP_FAIL:-}" ] || { [ -n "\${FAKE_UP_FAIL_DIGEST:-}" ] && grep -qF "\$FAKE_UP_FAIL_DIGEST" "\$envfile"; }; } \
+                && echo "\$id" >> "\$slots/.unhealthy"
+        done
+        exit 0 ;;
+    *" inspect -f {{.State.Running}} "*) echo true; exit 0 ;;
+    *" inspect -f {{.State.Status}} "*)
+        if grep -qx "\$last" "\$slots/.unhealthy" 2>/dev/null; then echo 'running unhealthy'; else echo 'running healthy'; fi
+        exit 0 ;;
+    *" inspect -f {{.Name}} "*) echo "/fake-\$last"; exit 0 ;;
+    *" inspect -f {{with index "*) exit 0 ;;
+    *" inspect -f {{json .NetworkSettings.Networks}} "*) echo '{}'; exit 0 ;;
+    *" network inspect "*) exit 1 ;;
+    *" rm -f "*)
+        for id in "\$@"; do
+            for f in "\$slots"/*; do [ -f "\$f" ] && sed -i "/^\$id\$/d" "\$f"; done
+        done
+        exit 0 ;;
+    *"smoke-check.sh"*) [ -n "\${FAKE_SMOKE_FAIL:-}" ] && exit 1; exit 0 ;;
+    *'printf "%s %s" "\${APP_DB_NAME:-app}"'*) echo "\${FAKE_DB_IDENTITY:-app app}"; exit 0 ;;
+    *" volume inspect "*) [ -n "\${FAKE_VOLUME_MISSING:-}" ] && exit 1; exit 0 ;;
     *" image inspect "*) [ "\${FAKE_PRESENT:-}" = 1 ] && exit 0; exit 1 ;;
     *" image ls "*) printf '%s\n' \${FAKE_IMAGES:-}; exit 0 ;;
     *" pull "*) [ "\${FAKE_PULL_FAIL:-}" = 1 ] && exit 1; exit 0 ;;
@@ -1340,18 +1627,22 @@ case " \$* " in
     *" config "*) exec docker "\$@" ;;
     *" ps -a "*) [ -n "\${FAKE_DOCKER_DOWN:-}" ] && exit 1; printf '%s\n' \${FAKE_PS:-}; exit 0 ;;
     *" volume ls "*) [ -n "\${FAKE_DOCKER_DOWN:-}" ] && exit 1; printf '%s\n' \${FAKE_VOLUMES:-}; exit 0 ;;
+    *" --no-deps api-worker "*)
+        [ -n "\${FAKE_WORKER_FAIL:-}" ] && exit 1
+        [ -n "\${FAKE_WORKER_FAIL_DIGEST:-}" ] && grep -qF "\$FAKE_WORKER_FAIL_DIGEST" "\$envfile" && exit 1
+        exit 0 ;;
     *" up -d --wait"*)
+        # The services a release depends on (its database); only FAKE_UP_FAIL fails
+        # them. A release's own container is started by the --scale case above.
         [ -n "\${FAKE_UP_FAIL:-}" ] && exit 1
-        # Only the release that names this digest fails to become healthy.
-        [ -n "\${FAKE_UP_FAIL_DIGEST:-}" ] && grep -qF "\$FAKE_UP_FAIL_DIGEST" "\$envfile" && exit 1
         exit 0 ;;
     *" run --rm -T --name "*)
         [ -n "\${FAKE_RUN_EXIT:-}" ] && exit "\$FAKE_RUN_EXIT"
         # A client that ignores TERM, so only the KILL after the grace stops it.
         [ -n "\${FAKE_RUN_IGNORE_TERM:-}" ] && trap '' TERM
         exec sleep "\${FAKE_RUN_SLEEP:-0}" ;;
-    *"RENAME TO app"*) [ -n "\${FAKE_RENAME_FAIL:-}" ] && exit 1; exit 0 ;;
-    *"DROP DATABASE app WITH"*) [ -n "\${FAKE_DROP_FAIL:-}" ] && exit 1; exit 0 ;;
+    *'RENAME TO "app"'*) [ -n "\${FAKE_RENAME_FAIL:-}" ] && exit 1; exit 0 ;;
+    *'DROP DATABASE "app" WITH'*) [ -n "\${FAKE_DROP_FAIL:-}" ] && exit 1; exit 0 ;;
     *" exec -T caddy cat "*) [ -z "\${FAKE_CADDYFILE:-}" ] || cat "\$FAKE_CADDYFILE"; exit 0 ;;
     *" ps -q "*) [ -n "\${FAKE_DB_DOWN:-}" ] || echo fake-container-id ;;
     *" pg_dump "*) [ "\$project" = "\${FAKE_DUMP_FAIL:-}" ] && exit 1; echo PGDMP-fake; exec sleep "\${FAKE_DUMP_SLEEP:-0}" ;;
@@ -1486,19 +1777,35 @@ wait "$rolling" || true
 check "a rollback waiting on a deploy goes back from the release that deploy put live" \
     grep -qxF "IMAGE_API=$(rel 12)" "$K/srv/state/shop/images.env"
 
-# The automatic rollback: a release that never becomes healthy is replaced by the
-# one before it, and the state still names that one.
+# A release that fails its checks never takes over: started beside the one serving,
+# it is removed, and the one serving is never stopped or touched.
 echo "IMAGE_API=$(rel 11)" > "$K/srv/state/shop/images.env"
+echo cserving > "$WORK/fake-slots/shop-api"
 : > "$WORK/fake.log"
-refuses "a release that never becomes healthy is rolled back to the one before it, and the deploy says how to see why" "failed and was rolled back. See why on the server: sudo docker compose -p shop logs --tail=80 api" \
+refuses "a release that never becomes healthy never takes over: the one serving keeps serving, untouched, and the deploy says how to see why" \
+    "failed before it took over; the release before it keeps serving, untouched. See why on the server: sudo docker compose -p shop logs --tail=80 api" \
     env FAKE_UP_FAIL_DIGEST="$(digest 1)" KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" deploy shop api "$D64"
-check "…by starting the release before it again" test "$(grep -c ' up -d --wait' "$WORK/fake.log")" -ge 2
+check "…started beside it (one more copy), then removed" \
+    bash -c "grep -qE -- '--no-recreate --scale api=2 api\$' '$WORK/fake.log' && grep -qE '^rm -f c[0-9]+\$' '$WORK/fake.log'"
+check "…the one serving never stopped, never removed, and its worker never restarted" \
+    bash -c "! grep -qE '^(stop|rm -f) cserving' '$WORK/fake.log' && grep -qx cserving '$WORK/fake-slots/shop-api' && ! grep -qF -- '--no-deps api-worker' '$WORK/fake.log'"
 check "…which the state still names" grep -qxF "IMAGE_API=$(rel 11)" "$K/srv/state/shop/images.env"
 check "…and the failed release is recorded" bash -c "tail -n 1 '$K/srv/state/shop/history' | grep -qE ' failed api IMAGE_API=$D64'"
+: > "$WORK/fake.log"
+refuses "a release that fails its smoke check never takes over either" "failed before it took over" \
+    env FAKE_SMOKE_FAIL=1 KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" deploy shop api "$D64"
+check "…smoke-checked by the new container's own name, never the service's" \
+    bash -c "grep -qE 'smoke-check.sh http://fake-c[0-9]+:80/api/health/ready' '$WORK/fake.log' && grep -qx cserving '$WORK/fake-slots/shop-api'"
+: > "$WORK/fake.log"
+refuses "a release whose worker fails once it took over is rolled back to the release before it" "failed and was rolled back. See why on the server: sudo docker compose -p shop logs --tail=80 api" \
+    env FAKE_WORKER_FAIL_DIGEST="$(digest 1)" KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" deploy shop api "$D64"
+check "…by starting the release before it again beside the failed one, which then stops" \
+    bash -c "[ \"\$(grep -c -- '--no-recreate --scale api=2 api\$' '$WORK/fake.log')\" = 2 ] && grep -qE '^stop c[0-9]+\$' '$WORK/fake.log' && [ \"\$(wc -l < '$WORK/fake-slots/shop-api')\" = 1 ]"
+check "…the state naming the release before it" grep -qxF "IMAGE_API=$(rel 11)" "$K/srv/state/shop/images.env"
 failed_before="$(grep -c ' failed api ' "$K/srv/state/shop/history")"
 refuses "when the release before it does not come back either, the deploy says the component may be down" \
-    "and so did putting the release before it back: the component may be down. See why on the server: sudo docker compose -p shop logs --tail=80 api" \
-    env FAKE_UP_FAIL=1 KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" deploy shop api "$D64"
+    "and so did putting the release before it back: the new release may still serve, unrecorded, or the component may be down. See why on the server: sudo docker compose -p shop logs --tail=80 api" \
+    env FAKE_WORKER_FAIL=1 KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" deploy shop api "$D64"
 check "…and still records the failed release" test "$(grep -c ' failed api ' "$K/srv/state/shop/history")" = "$((failed_before + 1))"
 
 # A migration that never finishes is cut off, so the project's lock is freed.
@@ -1568,7 +1875,7 @@ check "…and pulls and starts nothing" bash -c "! grep -qE ' (run|pull) ' '$WOR
 
 history_before="$(cat "$K/srv/state/shop/history")"
 : > "$K/srv/state/shop/images.env"
-refuses "a first deploy that never becomes healthy has nothing to roll back to, and says how to see why" "no earlier release to roll back to. See why on the server: sudo docker compose -p shop logs --tail=80 api" \
+refuses "a first deploy that never becomes healthy has nothing to roll back to, and says how to see why" "no earlier release to roll back to, and nothing of it serves. See why on the server: sudo docker compose -p shop logs --tail=80 api" \
     env FAKE_UP_FAIL=1 KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" deploy shop api "$D64"
 check "…and is still recorded, so remove never takes it for a component that never ran" \
     bash -c "tail -n 1 '$K/srv/state/shop/history' | grep -qE '^[0-9TZ:-]+ failed api IMAGE_API=$D64'"
@@ -1595,7 +1902,8 @@ check "…and runs nothing" bash -c "! grep -q ' run ' '$WORK/fake.log'"
 exec 5>&-
 
 cp -R "$K/srv/projects/shop" "$K/srv/projects/shop2"
-mkdir -p "$K/srv/state/shop2"
+mkdir -p "$K/srv/state/shop2" "$K/srv/secrets/shop2"
+cp "$K/srv/secrets/shop/"*.env "$K/srv/secrets/shop2/"
 echo "IMAGE_API=$(rel 10)" > "$K/srv/state/shop2/images.env"
 refuses "one project's failed dump fails the nightly run" "the backup of 'shop' failed" \
     env FAKE_DUMP_FAIL=shop KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" backup --all
@@ -1754,8 +2062,7 @@ rm -rf "$K/srv/projects/shop2" "$K/srv/state/shop2"
 
 # Removing what was never deployed.
 cp -R "$K/srv/projects/shop" "$K/srv/projects/typo"
-sed -i 's/ shop-/ typo-/' "$K/srv/projects/typo/site.caddy"
-printf '\n# web (spa)\nkeep.test {\n}\n' >> "$K/srv/projects/typo/site.caddy"
+printf 'header X-Kept "yes"\n' >> "$K/srv/projects/typo/web.caddy"
 refuses "remove needs the project name repeated" "--confirm must repeat the project name" fake remove typo --confirm shop
 mkdir -p "$K/srv/state/typo"
 echo "IMAGE_API=$(rel 30)" > "$K/srv/state/typo/images.env"
@@ -1796,16 +2103,76 @@ refuses "…and a katap.json of another shape, rather than read it as not listin
 # The typo's fix lists the domain under the right name while the typo still has
 # it: the removal must not be held by the very conflict it resolves.
 projects_json "$SHOP_JSON"
-chmod 640 "$K/srv/projects/typo/site.caddy"
-site_inode="$(stat -c %i "$K/srv/projects/typo/site.caddy")"
-check "a component that never ran is removed, with its site block (another component's volume blocks nothing)" \
-    bash -c "FAKE_VOLUMES='apiv2-db' KATAP_AUTHORIZED_KEYS='$WORK/rm-ak' KATAP_DOCKER='$WORK/fake-docker' KATAP_SRV='$K/srv' '$K/bin/katap' remove typo api --confirm typo >/dev/null 2>&1 && [ ! -e '$K/srv/projects/typo/api.conf' ] && ! grep -q '^# api (' '$K/srv/projects/typo/site.caddy' && grep -q '^# web (spa)' '$K/srv/projects/typo/site.caddy'"
-check "…site.caddy replaced by a rename, keeping its mode (a failed write never truncates it)" \
-    bash -c "[ \"\$(stat -c %i '$K/srv/projects/typo/site.caddy')\" != '$site_inode' ] && [ \"\$(stat -c %a '$K/srv/projects/typo/site.caddy')\" = 640 ]"
+check "a component that never ran is removed, with its unedited site extras (another component's volume blocks nothing)" \
+    bash -c "FAKE_VOLUMES='apiv2-db' KATAP_AUTHORIZED_KEYS='$WORK/rm-ak' KATAP_DOCKER='$WORK/fake-docker' KATAP_SRV='$K/srv' '$K/bin/katap' remove typo api --confirm typo >/dev/null 2>&1 && [ ! -e '$K/srv/projects/typo/api.conf' ] && [ ! -e '$K/srv/projects/typo/api.caddy' ] && [ -e '$K/srv/projects/typo/web.caddy' ]"
 check "…and its deploy key, and only its own" \
     bash -c "! grep -q 'typo api\"' '$WORK/rm-ak' && grep -q 'typo apiv2\"' '$WORK/rm-ak' && grep -q admin@laptop '$WORK/rm-ak'"
 check "…and a project left empty is removed whole" \
     bash -c "for c in '$K'/srv/projects/typo/*.conf; do c=\$(basename \"\$c\" .conf); KATAP_AUTHORIZED_KEYS='$WORK/rm-ak' KATAP_DOCKER='$WORK/fake-docker' KATAP_SRV='$K/srv' '$K/bin/katap' remove typo \"\$c\" --confirm typo >/dev/null 2>&1 || exit 1; done; [ ! -e '$K/srv/projects/typo' ] && [ ! -e '$K/srv/state/typo' ]"
+
+# The new copy is judged on its own health: a serving copy that has gone unhealthy
+# never blocks the release that replaces it. (katap.json aside: this fixture's
+# .conf files were edited by the tests above.)
+[ ! -f "$K/srv/katap.json" ] || mv "$K/srv/katap.json" "$K/srv/katap.json.aside"
+mv "$K/srv/state/.applied" "$K/srv/state/.applied.aside" 2>/dev/null || true
+echo "IMAGE_API=$(rel 11)" > "$K/srv/state/shop/images.env"
+echo cserving > "$WORK/fake-slots/shop-api"
+echo cserving > "$WORK/fake-slots/.unhealthy"
+: > "$WORK/fake.log"
+check "a release replaces a serving copy that has gone unhealthy (the new copy is judged on its own health)" \
+    env KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" deploy shop api "$D64"
+check "…which then stops" grep -qxF 'stop cserving' "$WORK/fake.log"
+rm -f "$WORK/fake-slots/.unhealthy"
+: > "$WORK/fake.log"
+refuses "a released component whose database volume is gone is refused before the dump and any migration runs" "refusing to start an empty database" \
+    env FAKE_VOLUME_MISSING=1 FAKE_PRESENT=1 KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" deploy shop api "$D64"
+check "…nothing dumped, run or started" bash -c "! grep -qE 'pg_dump| run --rm|--scale' '$WORK/fake.log'"
+# A first deploy whose worker fails after its API took over: nothing unrecorded serves.
+: > "$K/srv/state/shop/images.env"
+: > "$WORK/fake-slots/shop-api"
+: > "$WORK/fake.log"
+refuses "a first deploy whose worker fails once the API took over withdraws the API: nothing unrecorded serves" "nothing of it serves" \
+    env FAKE_WORKER_FAIL=1 KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$K/bin/katap" deploy shop api "$D64"
+check "…its copy taken off the network and removed" \
+    bash -c "grep -qE '^network disconnect katap-p-shop c[0-9]+\$' '$WORK/fake.log' && [ ! -s '$WORK/fake-slots/shop-api' ]"
+echo "IMAGE_API=$(rel 11)" > "$K/srv/state/shop/images.env"
+[ ! -f "$K/srv/katap.json.aside" ] || mv "$K/srv/katap.json.aside" "$K/srv/katap.json"
+mv "$K/srv/state/.applied.aside" "$K/srv/state/.applied" 2>/dev/null || true
+
+# The database a component's backup and restore use is the one its container was
+# made with, read inside it: never a name written into Katap.
+mkdir -p "$K/srv/state/dbid" "$K/srv/secrets/dbid"
+cp -R "$K/srv/projects/shop" "$K/srv/projects/dbid"
+cp "$K/srv/secrets/shop/"*.env "$K/srv/secrets/dbid/"
+echo "IMAGE_API=$(rel 10)" > "$K/srv/state/dbid/images.env"
+: > "$WORK/fake.log"
+KATAP_DOCKER="$WORK/fake-docker" katap backup dbid >/dev/null 2>&1 || true
+check "a dump names the database inside the container (APP_DB_NAME, app when unset), as postgres" \
+    grep -qF "exec -T api-db sh -c exec pg_dump -U postgres -d \"\${APP_DB_NAME:-app}\" -Fc --lock-wait-timeout=300s" "$WORK/fake.log"
+dbid_dump="$(find "$K/srv/backups/dbid" -name 'api-*-scheduled.dump' | head -n 1)"
+# A component made before redis= existed: its Redis found by name.
+sed -i '/^redis=/d' "$K/srv/projects/dbid/api.conf"
+: > "$WORK/fake.log"
+env FAKE_PRESENT=1 FAKE_DB_IDENTITY='orders orders_owner' KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" KATAP_SETTINGS="$K/katap.env" \
+    "$K/bin/katap" restore dbid api "$dbid_dump" --confirm dbid >/dev/null 2>&1 || true
+check "a restore of a database named orders, owned by orders_owner, builds orders_restore owned by that role" \
+    grep -qF -- "-v db=orders_restore -v owner=orders_owner" "$WORK/fake.log"
+check "…restores into it owned by orders_owner whatever role the dump was taken under" \
+    grep -qF -- "pg_restore -U postgres -d orders_restore --no-owner --role=orders_owner --single-transaction --exit-on-error" "$WORK/fake.log"
+check "…then drops orders and renames orders_restore to it" \
+    bash -c "grep -qF 'DROP DATABASE \"orders\" WITH (FORCE)' '$WORK/fake.log' && grep -qF 'ALTER DATABASE \"orders_restore\" RENAME TO \"orders\"' '$WORK/fake.log'"
+check "…and clears its Redis (found by name for a component made before redis=)" grep -qF "exec -T api-redis redis-cli FLUSHALL" "$WORK/fake.log"
+check "…having stopped every long-running service of the component, each by its own name, and not its database or Redis" \
+    grep -qE ' stop api api-worker$' "$WORK/fake.log"
+refuses "a restore refuses a database name that is not a plain identifier, before anything stops" "is not a plain lowercase identifier" \
+    env FAKE_PRESENT=1 FAKE_DB_IDENTITY='x;drop owner' KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" KATAP_SETTINGS="$K/katap.env" \
+    "$K/bin/katap" restore dbid api "$dbid_dump" --confirm dbid
+: > "$WORK/fake.log"
+refuses "a released component whose database volume is gone is refused, never started on an empty database" "refusing to start an empty database" \
+    env FAKE_VOLUME_MISSING=1 FAKE_PRESENT=1 KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" KATAP_SETTINGS="$K/katap.env" \
+    "$K/bin/katap" redeploy dbid api
+check "…before anything started" bash -c "! grep -qE 'up -d --wait' '$WORK/fake.log'"
+rm -rf "$K/srv/projects/dbid" "$K/srv/state/dbid" "$K/srv/secrets/dbid" "$K/srv/backups/dbid"
 
 # --- katap edge cloudflare / acme ------------------------------------------------
 
@@ -1814,41 +2181,35 @@ K="$(new_katap)"
 projects_json "$SHOP_JSON"
 applies >/dev/null 2>&1
 nest="$K/srv/secrets/blog/api.env"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=origin \
-    -keyout "$WORK/origin.key" -out "$WORK/origin.pem" >/dev/null 2>&1
-openssl genpkey -algorithm ec -pkeyopt ec_paramgen_curve:P-256 -out "$WORK/other.key" >/dev/null 2>&1
+# A tunnel token, as Cloudflare's dashboard gives it: base64 of {"a", "t", "s"}.
+printf '%s' '{"a":"0123456789abcdef","t":"6ff42ae2-765d-4adf-8112-31c55c1551ef","s":"c2VjcmV0LXNlY3JldC1zZWNyZXQ="}' | base64 -w0 > "$WORK/tunnel-token"
+echo 'not-a-token-at-all-but-long-enough-to-look-like-one' > "$WORK/bad-token"
 mkdir -p "$K/srv/edge"
 printf 'TLS_MODE=internal\nCADDY_IP=10.254.0.2\nTLS_MODE=internal\n' > "$K/srv/edge/edge.env"
 chmod 640 "$K/srv/edge/edge.env"
-edge_sum() { sha256sum "$K/srv/edge/edge.env" "$nest"; ls -A "$K/srv/edge/certs" 2>/dev/null || true; }
+edge_sum() { sha256sum "$K/srv/edge/edge.env" "$nest"; ls -A "$K/srv/edge/cloudflared" 2>/dev/null || true; }
 kedge() { env KATAP_DOCKER="$WORK/fake-docker" KATAP_SRV="$K/srv" "$@"; }
 edge_before="$(edge_sum)"
-refuses "edge cloudflare refuses a key that is not the certificate's" "does not belong to the certificate; nothing was changed" \
-    kedge "$K/bin/katap" edge cloudflare "$WORK/origin.pem" "$WORK/other.key"
+refuses "edge cloudflare refuses what is not a tunnel token" "not a Cloudflare tunnel token; nothing was changed" \
+    kedge "$K/bin/katap" edge cloudflare "$WORK/bad-token"
 check "…and changed nothing" test "$edge_before" = "$(edge_sum)"
-refuses "an edge that does not start in Cloudflare mode is put back" "back in internal mode" \
-    kedge FAKE_UP_FAIL=1 "$K/bin/katap" edge cloudflare "$WORK/origin.pem" "$WORK/origin.key"
-check "…with its mode, and no application told to trust Cloudflare" \
-    bash -c "[ \"\$(grep '^TLS_MODE=' '$K/srv/edge/edge.env')\" = TLS_MODE=internal ] && grep -qxF TRUST_CLOUDFLARE_HEADERS=false '$nest' && [ ! -e '$K/srv/edge/certs/origin.key' ]"
-cf_out="$(kedge "$K/bin/katap" edge cloudflare "$WORK/origin.pem" "$WORK/origin.key" 2>&1)" && cf_rc=0 || cf_rc=$?
-check "edge cloudflare installs the pair and Cloudflare's origin-pull CA" \
-    bash -c "[ $cf_rc = 0 ] && cmp -s '$WORK/origin.pem' '$K/srv/edge/certs/origin.pem' && cmp -s '$REPO/edge/cloudflare-origin-pull-ca.pem' '$K/srv/edge/certs/cf-origin-pull-ca.pem' && [ \"\$(stat -c %a '$K/srv/edge/certs/origin.key')\" = 600 ] && [ \"\$(stat -c %a '$K/srv/edge/certs/origin.pem')\" = 644 ]"
+refuses "an edge that does not start in Cloudflare mode is put back" "back in its previous mode" \
+    kedge FAKE_UP_FAIL=1 "$K/bin/katap" edge cloudflare "$WORK/tunnel-token"
+check "…with its mode, no token left behind, and no application told to trust Cloudflare" \
+    bash -c "[ \"\$(grep '^TLS_MODE=' '$K/srv/edge/edge.env')\" = TLS_MODE=internal ] && grep -qxF TRUST_CLOUDFLARE_HEADERS=false '$nest' && [ ! -e '$K/srv/edge/cloudflared/tunnel.env' ]"
+: > "$WORK/fake.log"
+cf_out="$(kedge "$K/bin/katap" edge cloudflare "$WORK/tunnel-token" 2>&1)" && cf_rc=0 || cf_rc=$?
+check "edge cloudflare keeps the token for the tunnel's connector alone (0600, in a 0700 directory)" \
+    bash -c "[ $cf_rc = 0 ] && grep -qxF \"TUNNEL_TOKEN=\$(cat '$WORK/tunnel-token')\" '$K/srv/edge/cloudflared/tunnel.env' && [ \"\$(stat -c %a '$K/srv/edge/cloudflared/tunnel.env')\" = 600 ] && [ \"\$(stat -c %a '$K/srv/edge/cloudflared')\" = 700 ]"
+check "…starts the connector and publishes no port (no public file)" \
+    bash -c "grep -qF 'compose.cloudflare.yml up -d --wait --remove-orphans' '$WORK/fake.log' && ! grep -qF 'compose.public.yml up' '$WORK/fake.log'"
 check "…sets the mode once, keeping the settings file's mode" \
     bash -c "[ \"\$(grep -c '^TLS_MODE=' '$K/srv/edge/edge.env')\" = 1 ] && grep -qxF TLS_MODE=cloudflare '$K/srv/edge/edge.env' && grep -qxF CADDY_IP=10.254.0.2 '$K/srv/edge/edge.env' && [ \"\$(stat -c %a '$K/srv/edge/edge.env')\" = 640 ]"
-check "…and only then tells each nestjs-api to trust Cloudflare's headers, naming it" \
-    bash -c "grep -qxF TRUST_CLOUDFLARE_HEADERS=true '$nest' && grep -qxF '  blog/api' <<<\"\$1\"" _ "$cf_out"
-cp "$K/srv/edge/certs/origin.pem" "$WORK/first.pem"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=rotated \
-    -keyout "$WORK/rotated.key" -out "$WORK/rotated.pem" >/dev/null 2>&1
-: > "$WORK/fake.log"
-kedge FAKE_UP_FAIL=1 "$K/bin/katap" edge cloudflare "$WORK/rotated.pem" "$WORK/rotated.key" >/dev/null 2>&1 || true
-check "a rotation the edge does not start with puts the previous certificate back" cmp -s "$WORK/first.pem" "$K/srv/edge/certs/origin.pem"
-check "…and recreates the edge with it, since nothing else in its configuration changed" \
-    test "$(grep -c 'up -d --wait --force-recreate caddy' "$WORK/fake.log")" = 2
-: > "$WORK/fake.log"
-kedge "$K/bin/katap" edge cloudflare "$WORK/rotated.pem" "$WORK/rotated.key" >/dev/null 2>&1
-check "a rotation in Cloudflare mode recreates the edge, so it serves the new certificate" \
-    bash -c "cmp -s '$WORK/rotated.pem' '$K/srv/edge/certs/origin.pem' && grep -qF 'up -d --wait --force-recreate caddy' '$WORK/fake.log'"
+check "…and only then tells each API to trust Cloudflare's headers, naming it" \
+    bash -c "grep -qxF TRUST_CLOUDFLARE_HEADERS=true '$nest' && grep -qxF '  blog/api TRUST_CLOUDFLARE_HEADERS' <<<\"\$1\"" _ "$cf_out"
+check "…and names each hostname to route to the edge over the tunnel" \
+    bash -c "grep -qF 'Service HTTP, URL 10.254.0.2:80' <<<\"\$1\" && grep -qxF '  api.shop.test' <<<\"\$1\"" _ "$cf_out"
+check "…its sites now addressed http://, for the connector" grep -qxF 'http://api.shop.test {' "$K/srv/state/edge/sites/shop.caddy"
 
 # An upgrade replaces the Caddyfile; the running edge keeps the one it started with.
 : > "$WORK/fake.log"
@@ -1857,10 +2218,18 @@ check "edge up leaves a running edge alone when its Caddyfile is current" bash -
 printf '# an older release\n' > "$WORK/old-Caddyfile"
 kedge FAKE_CADDYFILE="$WORK/old-Caddyfile" "$K/bin/katap" edge up >/dev/null 2>&1
 check "…and recreates it when the Caddyfile it serves is not the release's" grep -qF 'up -d --wait --force-recreate caddy' "$WORK/fake.log"
-refuses "an edge that does not start in acme mode is put back in Cloudflare mode" "back in cloudflare mode" \
+refuses "an edge that does not start in acme mode is put back in Cloudflare mode" "back in its previous mode" \
     kedge FAKE_UP_FAIL=1 "$K/bin/katap" edge acme
-check "…with every application already distrusting Cloudflare's headers" \
-    bash -c "grep -qxF TLS_MODE=cloudflare '$K/srv/edge/edge.env' && grep -qxF TRUST_CLOUDFLARE_HEADERS=false '$nest'"
+check "…with every application's settings back as Cloudflare mode needs them" \
+    bash -c "grep -qxF TLS_MODE=cloudflare '$K/srv/edge/edge.env' && grep -qxF TRUST_CLOUDFLARE_HEADERS=true '$nest'"
+mode_before="$(sha256sum "$K/srv/edge/edge.env" "$nest")"
+( exec 6>"$K/srv/state/blog/.lock"; flock 6; sleep 8 ) &
+held=$!
+sleep 1
+refuses "a mode switch while a project is busy refuses, changing nothing (no setting half rewritten)" "another operation on 'blog' is still running" \
+    kedge KATAP_LOCK_WAIT=2 "$K/bin/katap" edge acme
+check "…edge.env and every application's settings exactly as they were" test "$mode_before" = "$(sha256sum "$K/srv/edge/edge.env" "$nest")"
+wait "$held" 2>/dev/null || true
 cat > "$WORK/order-docker" <<STUB
 #!/usr/bin/env bash
 case " \$* " in *" up -d --wait"*) grep '^TRUST_CLOUDFLARE_HEADERS=' '$nest' > '$WORK/trust-at-up' ;; esac
@@ -1871,6 +2240,168 @@ env KATAP_DOCKER="$WORK/order-docker" KATAP_SRV="$K/srv" "$K/bin/katap" edge acm
 check "edge acme stops each application trusting Cloudflare before the edge admits everyone" \
     bash -c "grep -qxF TRUST_CLOUDFLARE_HEADERS=false '$WORK/trust-at-up' && grep -qxF TLS_MODE=acme '$K/srv/edge/edge.env'"
 K="$K_FAKE"
+
+# --- project networks, trusted addresses and release slots -------------------------
+
+section "project networks, trusted addresses and release slots"
+
+K_SLOTS_PREV="$K"
+K="$(new_katap)"
+NET="$WORK/net-state"
+rm -rf "$NET"
+mkdir -p "$NET"
+# A docker that keeps networks, attachments and each service's containers in files,
+# and renders compose config with the real one.
+cat > "$WORK/net-docker" <<STUB
+#!/usr/bin/env bash
+echo "\$*" >> "$NET/log"
+project=''
+prev=''
+for arg in "\$@"; do
+    [ "\$prev" = --project-name ] && project="\$arg"
+    prev="\$arg"
+done
+last="\${*: -1}"
+all="\$*"
+case " \$* " in
+    *" compose "*" config "*) exec docker "\$@" ;;
+    *" compose "*" ps -q caddy "*) [ -z "\${NET_EDGE_UP:-}" ] || echo caddyid; exit 0 ;;
+    *" compose "*" ps -a -q "*) cat "$NET/svc-\$project-\$last" 2>/dev/null; exit 0 ;;
+    *" --scale "*)
+        want="\${all##*--scale }"; want="\${want%% *}"; want="\${want#*=}"
+        while [ "\$(cat "$NET/svc-\$project-\$last" 2>/dev/null | wc -l)" -lt "\$want" ]; do
+            echo "c\$RANDOM\$RANDOM" >> "$NET/svc-\$project-\$last"
+        done
+        exit 0 ;;
+    *" network ls -q "*) cut -d' ' -f1 "$NET/networks" 2>/dev/null; exit 0 ;;
+    *" network inspect -f "*)
+        shift 4
+        out=''
+        for name in "\$@"; do
+            line="\$(grep "^\$name " "$NET/networks" 2>/dev/null)" || exit 1
+            out+="\${out:+ }\${line#* }"
+        done
+        echo "\$out"; exit 0 ;;
+    *" network inspect "*) grep -q "^\$last " "$NET/networks" 2>/dev/null; exit ;;
+    *" network create "*) sub="\${all##*--subnet }"; echo "\$last \${sub%% *}" >> "$NET/networks"; exit 0 ;;
+    *" network connect "*)
+        ip=''
+        alias=''
+        [[ "\$all" != *"--ip "* ]] || { ip="\${all##*--ip }"; ip="\${ip%% *}"; }
+        [[ "\$all" != *"--alias "* ]] || { alias="\${all##*--alias }"; alias="\${alias%% *}"; }
+        echo "\$last \$ip \$alias" >> "$NET/ips"; exit 0 ;;
+    *" inspect -f {{.State.Running}} "*) echo true ;;
+    *" inspect -f {{.State.Status}} "*) echo 'running healthy' ;;
+    *".Aliases"*) grep "^\$last " "$NET/ips" 2>/dev/null | tail -n 1 | cut -d' ' -f3 ;;
+    *" inspect -f {{.Name}} "*) echo "/\$last" ;;
+    *" inspect -f {{with index "*) grep "^\$last " "$NET/ips" 2>/dev/null | tail -n 1 | cut -d' ' -f2 ;;
+    *" inspect -f {{json .NetworkSettings.Networks}} "*) echo '{}' ;;
+    *" rm -f "*)
+        for id in "\$@"; do
+            for f in "$NET"/svc-*; do [ ! -f "\$f" ] || sed -i "/^\$id\$/d" "\$f"; done
+        done ;;
+esac
+exit 0
+STUB
+chmod +x "$WORK/net-docker"
+nk() { KATAP_DOCKER="$WORK/net-docker" katap "$@"; }
+
+mkdir -p "$K/srv/edge"
+echo 'EDGE_POOL=10.254.0.0/22' > "$K/srv/edge/edge.env"
+# Another network on this host already holds 10.254.1.0/24.
+echo 'foreign 10.254.1.0/24' > "$NET/networks"
+nk add one spa web one.test >/dev/null
+nk add one nestjs-api-starter api api.one.test >/dev/null
+nk add one node-ssr ssr ssr.one.test >/dev/null
+nk secrets one api >/dev/null
+check "a project's /24 skips the edge's own network (10.254.0.0/24) and any other network on this host" test "$(net_of one)" = 10.254.2
+check "its server-rendered app gets .10 and .11, which its API trusts with the edge's .2" \
+    test "$(env_get "$K/srv/secrets/one/api.env" TRUST_PROXY)" = 10.254.2.2,10.254.2.10,10.254.2.11
+nk add two spa web two.test >/dev/null
+nk secrets two web >/dev/null
+check "the next project gets the next free /24" test "$(net_of two)" = 10.254.3
+nk add three spa web three.test >/dev/null
+refuses "a pool with no free /24 left says so, and how to give it more" "no free /24 is left in EDGE_POOL (10.254.0.0/22)" nk secrets three web
+check "…recording nothing for that project" bash -c "! jq -e '.projects.three' '$K/srv/state/networks.json' >/dev/null"
+before_registry="$(cat "$K/srv/state/networks.json")"
+echo 'EDGE_POOL=10.200.0.0/16' > "$K/srv/edge/edge.env"
+nk secrets one web >/dev/null
+check "a project's /24 and fixed addresses never move, whatever the pool says later" test "$before_registry" = "$(cat "$K/srv/state/networks.json")"
+nk remove three --confirm three >/dev/null 2>&1
+nk remove two --confirm two >/dev/null
+check "removing a project that never ran frees its /24" bash -c "! jq -e '.projects.two' '$K/srv/state/networks.json' >/dev/null && jq -e '.projects.one' '$K/srv/state/networks.json' >/dev/null"
+
+# katap.json: an API, then a server-rendered app added after it.
+printf '%s\n' '{"host": "203.0.113.10", "projects": {"live": {"api": {"type": "nestjs-api-starter", "repo": "acme/live-api", "domains": ["api.live.test"]}}}}' > "$K/srv/katap.json"
+: > "$NET/log"
+nk apply --yes >/dev/null 2>&1
+live="$(net_of live)"
+live_env="$K/srv/secrets/live/api.env"
+check "apply creates the project's network on its /24: Docker hands out only .128-.255, the edge and fixed addresses sit below" \
+    grep -qxF "network create --driver bridge --subnet $live.0/24 --gateway $live.1 --ip-range $live.128/25 --label katap.project=live katap-p-live" "$NET/log"
+check "an API alone trusts the edge's address on its project network" test "$(env_get "$live_env" TRUST_PROXY)" = "$live.2"
+echo 'MY_SETTING=set-by-hand' >> "$live_env"
+others_before="$(grep -v '^TRUST_PROXY=' "$live_env" | sha256sum)"
+printf '%s\n' '{"host": "203.0.113.10", "projects": {"live": {"api": {"type": "nestjs-api-starter", "repo": "acme/live-api", "domains": ["api.live.test"]}, "web": {"type": "node-ssr", "repo": "acme/live-web", "domains": ["live.test"]}}}}' > "$K/srv/katap.json"
+live_out="$(nk apply --yes 2>&1)" || true
+check "a server-rendered app added after the API is trusted on the next apply, with no flag" \
+    test "$(env_get "$live_env" TRUST_PROXY)" = "$live.2,$live.10,$live.11"
+check "…by rewriting that line alone: every other line byte-identical, the hand-set value kept, mode 0600" \
+    bash -c "[ '$others_before' = \"\$(grep -v '^TRUST_PROXY=' '$live_env' | sha256sum)\" ] && [ \"\$(stat -c %a '$live_env')\" = 600 ]"
+check "…and apply names what changed, and in which component" says "$live_out" "Settings Katap keeps current changed" "live/api TRUST_PROXY"
+check "…once: the next apply changes nothing and says nothing of it" lacks "$(nk apply --yes 2>&1)" "Settings Katap keeps current changed"
+check "…and created the network once" test "$(grep -c 'network create .*katap-p-live$' "$NET/log")" = 1
+
+# A component made before a trait existed (Katap v2) gets its type's traits on apply.
+sed -i '/^server_caller=/d; /^frontend=/d' "$K/srv/projects/live/web.conf"
+sed -i '/^redis=/d' "$K/srv/projects/live/api.conf"
+trait_out="$(nk apply --yes 2>&1)" || true
+check "apply gives a component made before its type's traits (server_caller, frontend, redis) the ones its type states" \
+    bash -c "grep -qxF server_caller=true '$K/srv/projects/live/web.conf' && grep -qxF frontend=true '$K/srv/projects/live/web.conf' && grep -qxF redis=api-redis '$K/srv/projects/live/api.conf' && grep -qF 'update live/web' <<<\"\$1\"" _ "$trait_out"
+
+# Deploys of the server-rendered app: side by side, attached after the checks, at
+# its fixed addresses in turn.
+: > "$NET/log"
+nk deploy live web "ghcr.io/acme/live-web@$(digest 1)" >/dev/null 2>&1 || true
+first="$(cat "$NET/svc-live-web")"
+check "a deploy puts the new web on its project network at its first fixed address before its smoke check, without the alias (its server can call the APIs; Caddy cannot reach it yet)" \
+    bash -c "c=\$(grep -nxF 'network connect --ip $live.10 katap-p-live $first' '$NET/log' | cut -d: -f1); s=\$(grep -n 'smoke-check.sh http://$first:3000/' '$NET/log' | cut -d: -f1); [ -n \"\$c\" ] && [ -n \"\$s\" ] && [ \"\$c\" -lt \"\$s\" ]"
+check "…and gives it the component's alias, at the same address, only once that check passed" \
+    bash -c "s=\$(grep -n 'smoke-check.sh http://$first:3000/' '$NET/log' | cut -d: -f1); a=\$(grep -nxF 'network connect --ip $live.10 --alias live-web katap-p-live $first' '$NET/log' | cut -d: -f1); [ -n \"\$a\" ] && [ \"\$s\" -lt \"\$a\" ]"
+: > "$NET/log"
+nk deploy live web "ghcr.io/acme/live-web@$(digest 2)" >/dev/null 2>&1 || true
+second="$(cat "$NET/svc-live-web")"
+check "the next release starts beside it and takes the other fixed address" \
+    bash -c "grep -qF -- '--no-recreate --scale web=2 web' '$NET/log' && grep -qxF 'network connect --ip $live.11 --alias live-web katap-p-live $second' '$NET/log'"
+check "…then the one before it stops (its grace period drains it) and is removed" \
+    bash -c "grep -qxF 'stop $first' '$NET/log' && grep -qxF 'rm -f $first' '$NET/log' && [ \"\$(wc -l < '$NET/svc-live-web')\" = 1 ]"
+check "…and no deploy reloads the edge (Caddy finds the alias on the project network)" bash -c "! grep -q 'caddy reload' '$NET/log'"
+# A copy an interrupted rollout left: running, at the free fixed address, never aliased.
+echo cleft >> "$NET/svc-live-web"
+echo "cleft $live.10 " >> "$NET/ips"
+: > "$NET/log"
+nk redeploy live web >/dev/null 2>&1 || true
+check "a copy an interrupted rollout left behind is removed, freeing its fixed address" \
+    bash -c "grep -qxF 'stop cleft' '$NET/log' && grep -qxF 'rm -f cleft' '$NET/log' && ! grep -qx cleft '$NET/svc-live-web'"
+check "katap redeploy restarts it on the release it serves, side by side, back at its first address" \
+    grep -qE "^network connect --ip $live\.10 --alias live-web katap-p-live c[0-9]+\$" "$NET/log"
+refuses "…and refuses a component with no release serving" "has no release serving" nk redeploy live api
+printf 'MemTotal: 2048 kB\nMemAvailable: 1024 kB\n' > "$WORK/meminfo"
+: > "$NET/log"
+refuses "a release is refused when the host cannot hold it beside the one serving" "the current release keeps serving" \
+    env KATAP_MEMINFO="$WORK/meminfo" KATAP_DOCKER="$WORK/net-docker" KATAP_SRV="$K/srv" KATAP_SETTINGS="$K/katap.env" "$K/bin/katap" deploy live web "ghcr.io/acme/live-web@$(digest 3)"
+check "…before anything new started" bash -c "! grep -qF -- '--scale' '$NET/log'"
+: > "$NET/log"
+NET_EDGE_UP=1 nk edge up >/dev/null 2>&1 || true
+check "edge up attaches the edge to every project network, at .2 of its /24 (none for a network not created yet)" \
+    bash -c "grep -qxF 'network connect --ip $live.2 katap-p-live caddyid' '$NET/log' && ! grep -q 'katap-p-one caddyid' '$NET/log'"
+sed -i 's|^cloud_metadata=.*||' "$K/srv/projects/live/web.conf"
+echo cloud_metadata=true >> "$K/srv/projects/live/web.conf"
+: > "$NET/log"
+nk redeploy live web >/dev/null 2>&1 || true
+check "a component given cloudMetadata joins the metadata network, as its default route, its containers unable to reach each other there" \
+    bash -c "grep -qE '^network create --driver bridge --subnet 10\.253\.255\.0/24 -o com\.docker\.network\.bridge\.enable_icc=false --label katap\.network=cloud katap-cloud\$' '$NET/log' && grep -qE '^network connect --gw-priority 100 katap-cloud c[0-9]+\$' '$NET/log'"
+K="$K_SLOTS_PREV"
 
 # --- ssh-dispatch detaches from the session --------------------------------------
 
@@ -1918,32 +2449,50 @@ check "each dispatch leaves its log under its project, readable by the deploy us
 section "edge/Caddyfile validates with real sites"
 
 CADDY_IMAGE="$(grep -E '^\s*image: caddy' "$REPO/edge/compose.yml" | awk '{print $2}')"
-mkdir -p "$WORK/certs"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=origin -keyout "$WORK/certs/origin.key" -out "$WORK/certs/origin.pem" 2>/dev/null
-cp "$WORK/certs/origin.pem" "$WORK/certs/cf-origin-pull-ca.pem"
-for mode in acme cloudflare internal; do
-    check "caddy validate, TLS_MODE=$mode, with the shop and blog sites" \
-        docker run --rm -e TLS_MODE="$mode" \
-            -v "$K/edge/Caddyfile:/etc/caddy/Caddyfile:ro" -v "$K/srv/projects:/etc/caddy/projects:ro" \
-            -v "$WORK/certs:/etc/caddy/certs:ro" "$CADDY_IMAGE" caddy validate --config /etc/caddy/Caddyfile
-done
-
-# The client address is set on the proxied request itself, in Cloudflare mode only.
-xff() {
-    docker run --rm -e TLS_MODE="$1" -v "$K/edge/Caddyfile:/etc/caddy/Caddyfile:ro" -v "$K/srv/projects:/etc/caddy/projects:ro" \
-        -v "$WORK/certs:/etc/caddy/certs:ro" "$CADDY_IMAGE" caddy adapt --config /etc/caddy/Caddyfile 2>/dev/null \
-        | jq -c '[.. | objects | select(.handler? == "reverse_proxy") | .headers.request.set["X-Forwarded-For"] // null] | unique'
+CF_IP="$(grep '^CLOUDFLARED_IP=' "$REPO/edge/edge.env" | cut -d= -f2)"
+# The sites as katap renders them in <mode>, then caddy's own reading of the result.
+caddy_in() {
+    local mode="$1"
+    shift
+    mkdir -p "$K/srv/edge"
+    echo "TLS_MODE=$mode" > "$K/srv/edge/edge.env"
+    KATAP_DOCKER=true katap edge reload >/dev/null 2>&1
+    docker run --rm -e TLS_MODE="$mode" -e CLOUDFLARED_IP="$CF_IP" \
+        -v "$K/edge/Caddyfile:/etc/caddy/Caddyfile:ro" -v "$K/edge/modes:/etc/caddy/modes:ro" \
+        -v "$K/srv/projects:/etc/caddy/projects:ro" -v "$K/srv/state/edge/sites:/etc/caddy/sites:ro" \
+        "$CADDY_IMAGE" caddy "$@" --config /etc/caddy/Caddyfile
 }
-check "cloudflare mode: every proxied request carries X-Forwarded-For from CF-Connecting-IP" \
-    test "$(xff cloudflare)" = '[["{http.request.header.CF-Connecting-IP}"]]'
-check "acme mode: no proxied request takes a client-supplied header as the address" \
-    test "$(xff acme)" = '[null]'
+for mode in acme cloudflare internal; do
+    check "caddy validate, TLS_MODE=$mode, with the generated sites and their extras" caddy_in "$mode" validate
+done
+adapted_acme="$(caddy_in acme adapt 2>/dev/null)"
+adapted_cf="$(caddy_in cloudflare adapt 2>/dev/null)"
+rm -f "$K/srv/edge/edge.env"
+xff() { jq -c '[.. | objects | select(.handler? == "reverse_proxy") | .headers.request.set["X-Forwarded-For"] // null] | unique' <<<"$1"; }
+check "acme mode: every proxied request carries X-Forwarded-For set to the client address Caddy decided" \
+    test "$(xff "$adapted_acme")" = '[["{http.vars.client_ip}"]]'
+check "cloudflare mode: the same, every one" test "$(xff "$adapted_cf")" = '[["{http.vars.client_ip}"]]'
+check "cloudflare mode: Caddy trusts the tunnel's connector alone, takes CF-Connecting-IP from it, strictly, and serves HTTP only" \
+    bash -c "jq -e --arg ip '$CF_IP/32' '[.apps.http.servers[] | (.trusted_proxies.ranges == [\$ip]) and (.client_ip_headers == [\"CF-Connecting-IP\"]) and (.trusted_proxies_strict == 1) and (.listen == [\":80\"])] | all' <<<\"\$1\" >/dev/null" _ "$adapted_cf"
+check "acme mode: Caddy trusts no proxy at all" \
+    bash -c "jq -e '[.apps.http.servers[] | .trusted_proxies == null and .client_ip_headers == null] | all' <<<\"\$1\" >/dev/null" _ "$adapted_acme"
+check "every site sets Referrer-Policy, X-Frame-Options and Permissions-Policy only when the application set none" \
+    bash -c "for h in Referrer-Policy X-Frame-Options Permissions-Policy; do jq -e --arg h \"\$h\" '[.. | objects | select(.handler? == \"headers\") | .response | select(.require.headers | has(\$h)) | .set | has(\$h)] | any' <<<\"\$1\" >/dev/null || exit 1; done" _ "$adapted_acme"
+check "…and the default Permissions-Policy leaves geolocation to the application" bash -c "! grep -q 'geolocation=()' '$REPO/edge/Caddyfile'"
+check "the access log is a rotated file, kept at most 14 days, with the query string dropped" \
+    bash -c "jq -e '[.logging.logs[] | select(.writer.output? == \"file\") | (.writer.filename == \"/var/log/caddy/access.log\") and (.writer.roll_keep_days == 14) and (.encoder.fields[\"request>uri\"].filter == \"regexp\")] | (length > 0 and all)' <<<\"\$1\" >/dev/null" _ "$adapted_acme"
 
 # --- End to end -----------------------------------------------------------------
 
 if [ "${E2E:-}" = 1 ]; then
-    # shellcheck source=tests/e2e.sh
-    . "$REPO/tests/e2e.sh"
+    # shellcheck source=tests/e2e-plain.sh
+    . "$REPO/tests/e2e-plain.sh"
+    # The laravel-api starter deployed for real: needs its checkout, so it runs
+    # only when asked (E2E_LARAVEL=1), never in CI.
+    if [ "${E2E_LARAVEL:-}" = 1 ]; then
+        # shellcheck source=tests/e2e.sh
+        . "$REPO/tests/e2e.sh"
+    fi
 fi
 
 # --- Result ---------------------------------------------------------------------
