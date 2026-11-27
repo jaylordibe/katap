@@ -1,8 +1,6 @@
 <div align="center">
 
-# Katap
-
-## Many projects. One server. Deployed safely.
+<img src="docs/images/cover.webp" width="100%" alt="Katap — Many projects. One server. Deployed safely.">
 
 You give Katap an image; Katap runs it on your server,<br>
 next to your other projects, behind one HTTPS edge.
