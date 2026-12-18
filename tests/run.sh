@@ -309,6 +309,9 @@ open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    
 mutate "a bind mount of /run (where the Docker socket lives)" "bind-mounts /run, /var/run or /home" '
 import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
 open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    volumes:\n      - /run:/hostrun\n", 1))'
+mutate "a bind mount of /home (where users keep their keys)" "bind-mounts /run, /var/run or /home" '
+import sys; p = sys.argv[1] + "/web.yml"; s = open(p).read()
+open(p, "w").write(s.replace("    mem_limit: 128m\n", "    mem_limit: 128m\n    volumes:\n      - /home:/hosthome\n", 1))'
 mutate "a volume over a host path" "a volume over a host path or another driver" '
 import sys; p = sys.argv[1] + "/api.yml"; s = open(p).read()
 open(p, "w").write(s.replace("volumes:\n  api-db:\n", "volumes:\n  api-db:\n    driver_opts: {type: none, o: bind, device: /var/run}\n", 1))'

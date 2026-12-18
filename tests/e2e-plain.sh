@@ -45,9 +45,16 @@ from_container() {
     docker run --rm --network "container:$id" "$PLAIN_CURL_IMAGE" -sS --max-time 5 "$@"
 }
 cannot_resolve_from() {
-    local status=0
-    from_container "$1" -o /dev/null "http://$2/" >/dev/null 2>&1 || status=$?
-    [ "$status" = 6 ]
+    local status=0 out
+    out="$(from_container "$1" -o /dev/null -w '%{remote_ip}' "http://$2/" 2>&1)" || status=$?
+    [ "$status" = 6 ] && return 0
+    # Docker's DNS forwards a name it does not hold to the host's resolver; on a
+    # host whose resolver a container cannot reach, the lookup times out rather
+    # than failing fast. Either way the name has no address: curl says
+    # "Resolving timed out" only before it has one.
+    [ "$status" = 28 ] && [[ "$out" == *"Resolving timed out"* ]] && return 0
+    echo "$2 from $1: curl exit $status, not 6 (could not resolve): $out"
+    return 1
 }
 # The one running served container of <project>/<component>.
 served_id() { docker ps -q --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.service=$2" | head -n 1; }
@@ -232,7 +239,7 @@ EOF
     check "…every request during the deploy answered 200, by the release before it or by it" \
         bash -c "[ \"\$(wc -l < '$WORK/probe-slow.log')\" -ge 50 ] && ! grep -vE '^200 [0-9.]+ isoa-v(1|2)\$' '$WORK/probe-slow.log'"
     check "…none waited a second or more: nothing was held for a gap" \
-        bash -c "! awk '\$2 >= 1.0 { found = 1 } END { exit !found }' '$WORK/probe-slow.log'"
+        bash -c "! awk '\$2 >= 1.0 { print; found = 1 } END { exit !found }' '$WORK/probe-slow.log'"
     check "…and the new release serves at the end" bash -c "tail -n 1 '$WORK/probe-slow.log' | grep -q 'isoa-v2\$'"
 
     local variant variant_rc
