@@ -45,9 +45,11 @@ from_container() {
     docker run --rm --network "container:$id" "$PLAIN_CURL_IMAGE" -sS --max-time 5 "$@"
 }
 cannot_resolve_from() {
-    local status=0
-    from_container "$1" -o /dev/null "http://$2/" >/dev/null 2>&1 || status=$?
-    [ "$status" = 6 ]
+    local status=0 out
+    out="$(from_container "$1" -o /dev/null -w '%{remote_ip}' "http://$2/" 2>&1)" || status=$?
+    [ "$status" = 6 ] && return 0
+    echo "$2 from $1: curl exit $status, not 6 (could not resolve): $out"
+    return 1
 }
 # The one running served container of <project>/<component>.
 served_id() { docker ps -q --filter "label=com.docker.compose.project=$1" --filter "label=com.docker.compose.service=$2" | head -n 1; }
