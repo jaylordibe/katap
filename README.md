@@ -46,7 +46,7 @@ switches to the new release only once it is healthy.
 - **SSH access** to it as `root`, or as a user with `sudo` ([Server access and identity](docs/server-access.md)). SSH must listen on port 22.
 - **Its cloud firewall** allows 22, 80 and 443: port 22 also for GitHub Actions, which deploys over SSH. Behind [Cloudflare Tunnel](docs/reference.md#cloudflare-mode), 22 alone.
 - **A domain** whose DNS you can edit.
-- **Each application** in a GitHub repository, with a `Dockerfile`. The APIs from [nestjs-api](https://github.com/jaylordibe/nestjs-api) and [laravel-api](https://github.com/jaylordibe/laravel-api) have one. For a frontend, see [Packaging the application](docs/deploying.md#1-package-the-application).
+- **Each application** in a GitHub repository, with a `Dockerfile`. The APIs from [nestjs-api-starter](https://github.com/jaylordibe/nestjs-api-starter) and [laravel-api-starter](https://github.com/jaylordibe/laravel-api-starter) have one. For a frontend, see [Packaging the application](docs/deploying.md#1-package-the-application).
 
 ## Quick start
 
@@ -144,7 +144,7 @@ variables → Actions**:
 | Secrets | `KATAP_SSH_KEY` | The private key it printed, every line |
 | Secrets | `KATAP_HOST` | The server's address |
 | Secrets | `KATAP_KNOWN_HOSTS` | The server's host key line |
-| Variables | `KATAP_PROJECT`, `KATAP_COMPONENT` | `shop`, `api` |
+| Variables | `KATAP_PROJECT`, `KATAP_COMPONENT`, `KATAP_URL` | `shop`, `api`, `https://api.example.com` (turns on the public check after a deploy) |
 
 The private key is shown once and isn't kept on the server. A staging
 component's are named `KATAP_STAGING_…`.
@@ -152,7 +152,7 @@ component's are named `KATAP_STAGING_…`.
 ### 6. Add the workflow and push
 
 *In each repository:*
-- **Made from [laravel-api](https://github.com/jaylordibe/laravel-api) or [nestjs-api](https://github.com/jaylordibe/nestjs-api)?** It already builds in `publish-image.yml`: add the deploy jobs as [The starters' workflow](docs/presets.md#the-starters-workflow) says.
+- **Made from [laravel-api-starter](https://github.com/jaylordibe/laravel-api-starter) or [nestjs-api-starter](https://github.com/jaylordibe/nestjs-api-starter)?** It already builds in `publish-image.yml`: add the deploy jobs as [The starters' workflow](docs/presets.md#the-starters-workflow) says.
 - **Any other repository:** copy [`examples/github-workflow.yml`](examples/github-workflow.yml) to `.github/workflows/`, unchanged. It's GitHub's standard build-and-push, plus the Katap deploy jobs.
 
 More detail, and a repository that already builds its image another way: [The workflow](docs/deploying.md#2-the-workflow).
@@ -232,6 +232,8 @@ and check the host key: [Server access and identity](docs/server-access.md).
 - **Katap automates nothing destructive:** it never drops volumes or regenerates keys. Your application's own forward migrations do run on every deploy.
 
 The full model, and what it doesn't protect against: [Security model](docs/security.md).
+To report a vulnerability, see [SECURITY.md](SECURITY.md); please don't open a
+public issue.
 
 ## Documentation
 
@@ -255,6 +257,11 @@ The full model, and what it doesn't protect against: [Security model](docs/secur
 tests/run.sh          # static and unit tests, in a pinned Linux container
 E2E=1 tests/run.sh    # plus a real deploy on local Docker
 ```
+
+The suite needs Docker. It also checks the presets against a
+[nestjs-api-starter](https://github.com/jaylordibe/nestjs-api-starter) checkout
+beside this one (`../nestjs-api`); without it that check fails. `E2E_LARAVEL=1`
+builds `../laravel-api`, or the path in `E2E_LARAVEL_API`.
 
 Issues and pull requests are welcome. Run `tests/run.sh` before opening a pull
 request, and `E2E=1 tests/run.sh` for anything that changes a deploy.
