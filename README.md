@@ -197,18 +197,12 @@ flowchart LR
     K -- "rolls out" --> A1 & A4
 ```
 
-A **deploy:**
-1. checks the component's settings;
-2. pulls the image, unless it's already on the server;
-3. dumps the database;
-4. runs the migrations;
-5. starts the new release beside the one serving, and waits for its health check;
-6. checks the new release answers;
-7. switches traffic to it, then stops the old one.
-
-A new release that fails its checks never takes over, so the previous one keeps
-serving with no downtime. Migrations are not undone, so keep them backward
-compatible: [What a deploy does](docs/operations.md#what-a-deploy-does).
+A **deploy** checks the component's settings, pulls the image by digest, dumps
+the database, runs the migrations, starts the new release beside the one
+serving, and switches traffic only once the new release is healthy and answers.
+A release that fails its checks never takes over, so the previous one keeps
+serving. Migrations are not undone, so keep them backward compatible. Every step
+and how it fails: [What a deploy does](docs/operations.md#what-a-deploy-does).
 
 ## The SSH keys involved
 
