@@ -8,7 +8,6 @@
 | install: … of another major version, which changes how deploys work | The latest release is of another major version than the server runs | Read [Updating Katap](updating.md), then pass `--version` with that release |
 | install: … a Katap checkout with no release record | `/srv/katap` has no `/etc/katap/release` and is not at a release tag | Read [Updating Katap](updating.md), then pass `--version` |
 | install: has local changes | Files under `/srv/katap` were edited or added | `git -C /srv/katap status`; see [Updating Katap](updating.md#what-the-installer-refuses) |
-| install: pins no release-signing key / is not signed by a key / is a lightweight tag | The release is not signed by a key this server trusts | [What the installer refuses](updating.md#what-the-installer-refuses) |
 | install: … is older than …, which this server runs | `--version` names an older release | Add `--allow-downgrade` if you mean it |
 | install: unknown option '--harden-ssh' | SSH is hardened by default; the option does not exist | Drop it; `--no-harden-ssh` opts out |
 | provision: SSH not hardened: no authorised key | No `authorized_keys` file for your account or root | Add your key, then run the installer again |

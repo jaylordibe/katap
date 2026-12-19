@@ -7,8 +7,7 @@ installer again:
 curl -fsSL https://raw.githubusercontent.com/jaylordibe/katap/main/install.sh | sudo bash
 ```
 
-It moves `/srv/katap` to the latest release, once it has verified the release's
-signature ([Releasing Katap](releasing.md)), records it in `/etc/katap/release`,
+It moves `/srv/katap` to the latest release, records it in `/etc/katap/release`,
 and runs that release's `host/provision.sh`. When the latest release is a new
 major version, it refuses and changes nothing: moving to another major version
 always needs `--version vX.Y.Z`, after reading that release's notes. The same flag
@@ -51,7 +50,7 @@ the order below. What changes:
 - **Every service drops every capability and has limits** ([Container limits](reference.md#container-limits)).
 - **Containers cannot reach the cloud's metadata service** unless their component has `"cloudMetadata": true` ([Cloud metadata](reference.md#cloud-metadata)).
 - **The preset types are renamed:** `nestjs-api` is `nestjs-api-starter`, `laravel-api` is `laravel-api-starter` ([Presets](presets.md)). A `service` type runs any image.
-- **Releases are signed**, and SSH is hardened by default (`--no-harden-ssh` opts out; `--harden-ssh` is gone).
+- **SSH is hardened by default** (`--no-harden-ssh` opts out; `--harden-ssh` is gone).
 
 The deploy step needs no change. Until step 6 is done, deploys are refused, and
 the sites keep serving from the v2 containers.
@@ -125,15 +124,13 @@ ssh admin@203.0.113.10 sudo tar -C /srv -czf - backups > katap-v2-backups.tgz
 
 ### 3. Install v3
 
-*Server.* Check that the release's signing key is in `install.sh` on `main` (the
-`RELEASE_SIGNERS` line), then:
+*Server.* Run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jaylordibe/katap/main/install.sh | sudo bash -s -- --version v3.0.0
 ```
 
-It pins the release-signing key in `/etc/katap/release-signers`, verifies the
-release, and provisions the server. Know what provisioning now does:
+It installs the release and provisions the server. Know what provisioning now does:
 
 - **The metadata rule is installed, not turned on.** On a server upgraded from v2 (it has `/srv/projects` but no `/srv/state/networks.json`), provisioning installs `katap-firewall.service` without enabling or starting it (not even at a reboot or a restart of Docker), so containers keep the cloud's metadata service until the end of step 6.
 - **SSH password login goes off** when your account or root has an authorised key. Pass `--no-harden-ssh` to keep `sshd` as it is.
@@ -249,8 +246,6 @@ Only before step 7. Once deploys resume, the copies of step 1 hold an older
 `images.env` and history than the database's schema, and restoring them would
 put those back.
 
-v2's releases are not signed, so v3's installer refuses them: use v2's own.
-
 1. Put back the copies of step 1:
    ```bash
    sudo apt-get install -y rsync
@@ -323,9 +318,6 @@ Each refusal changes nothing:
 | Refusal | Why | What to do |
 |---|---|---|
 | `has local changes` | Files under `/srv/katap` were edited or added. An upgrade would lose them, and the installer runs as root | `git -C /srv/katap status`; move your changes out of the tool (projects belong in `/srv/katap.json` and `/srv/projects`), then `git -C /srv/katap checkout -- .` and remove the added files |
-| `pins no release-signing key yet` | The installer on `main` holds no signing key, so it can verify no release | Wait for a release whose key is published ([Releasing Katap](releasing.md)) |
-| `is a lightweight tag` / `is not signed by a key in /etc/katap/release-signers` | The release is unsigned, or signed by a key this server does not trust: every release before v3, or one made by someone else | Install a signed release. A v1 or v2 release: use that release's own `install.sh` |
-| `the tag published as … says it is …` / `does not name …` | The tag is not the one asked for, or not of that commit | Treat it as tampering; install nothing from it |
 | `is older than …, which this server runs` | `--version` names an older release | Add `--allow-downgrade` if you mean it |
 | `no published release` | GitHub has no Release for Katap yet | Use `--version` with a release tag |
 | `GitHub refused the request (rate limit)` | Too many anonymous GitHub API calls from this address | Wait, or pass `--version vX.Y.Z` |

@@ -34,7 +34,7 @@ hostile.
 | **What may deploy** | Only images from the component's own image repository, by digest. `/srv/katap.json` is root's and only read by the deploy user, so no deploy key can change it, and a deploy is refused while a component's `.conf` disagrees with it |
 | **Registry credentials** | Katap stores none. A deploy pulls a private image with the GitHub Actions job's own token, sent on the SSH session's input (never in the request, which is logged), written to a 0600 file the worker reads once and removes, and used once, for `ghcr.io` only, in a Docker configuration deleted after the pull. The token expires when the job ends. Give the deploy job only `permissions: packages: read`: the server receives whatever that token may do |
 | **Supply chain** | Images are built and scanned in the application's own CI and deployed by digest. Caddy, Cloudflare's connector, PostgreSQL, Redis and the smoke-check image are pinned by digest in Katap. A component with no release has no image: its placeholder (`registry.invalid/…`) cannot be pulled, and `katap run` refuses it. Docker's apt key is trusted only when the downloaded file holds exactly one key, with Docker's published fingerprint |
-| **The tool** | `/srv/katap` is root's, at the commit of a signed release. A deploy refuses a tool with local modifications, or one not at the commit `/etc/katap/release` names |
+| **The tool** | `/srv/katap` is root's, at the commit of a release. A deploy refuses a tool with local modifications, or one not at the commit `/etc/katap/release` names |
 | **SSH** | Once an administrator's key is authorised, provisioning turns off password and keyboard-interactive login and allows root by key only (`--no-harden-ssh` skips it). The firewall rate-limits new SSH connections |
 | **Destructive operations** | Katap automates none. Nothing drops a volume, regenerates a key or runs a fresh migration. `restore` is human-only, needs `--confirm`, and dumps first. `apply` never removes anything; `remove` removes only components that never ran. The application's own forward migrations do run on every deploy, after a pre-deploy dump, and are never reversed automatically |
 
@@ -42,16 +42,15 @@ hostile.
 
 It is fetched from `main` on GitHub, which keeps the one-line command the same
 across every release, and does as little as it can on `main`'s authority. It runs
-as root, finds the latest GitHub Release, and installs it only if its tag is
-signed by a key the server has pinned ([Releasing Katap](releasing.md)). It checks
+as root, finds the latest GitHub Release, and checks
 the tool out at exactly that tag's commit with git hooks off, then hands over to
 that release's own `host/provision.sh`. It refuses a tool directory with local
 changes, and an older release than the one installed.
 
-`main` is trusted for two things: the installer script itself, and at a server's
-first install, the keys it pins. After that, a release must be signed by a pinned
-key, whatever `main` says. A fork changes the name in `install.sh` and in its
-deploy step, signs its own releases, and protects its repository the same way:
+A server trusts what the repository publishes: the installer on `main` and its
+releases. So the repository is protected ([Releasing Katap](releasing.md)), and a
+fork changes the name in `install.sh` and in its deploy step, and protects its
+repository the same way:
 - a ruleset that requires pull requests on `main`;
 - a ruleset that blocks updating and deleting `v*` tags;
 - immutable releases.
@@ -67,7 +66,7 @@ These are accepted as residual risk:
 - **Caddy joins every project's network.** A flaw in Caddy would reach every project's served containers. A container that reaches Caddy reaches only what any visitor reaches.
 - **A project's server-side callers are trusted proxies of its APIs.** A compromised `node-ssr` can tell its own project's APIs any client address. It cannot tell another project's.
 - **A component with `"cloudMetadata": true` holds the server's cloud credentials** when compromised, as the host itself always does. Keep the server's cloud identity to what that component needs.
-- **A first install trusts `main`.** Whoever controls `main` controls the installer script and the keys a new server pins. A server already installed keeps the keys it pinned.
+- **A server trusts the repository.** Whoever controls the repository controls the installer on `main` and what a release contains. Its rulesets and immutable releases stop a tag or release being changed after the fact, not a compromised owner account.
 - **The tunnel token is a credential.** In Cloudflare mode, whoever holds it can run a connector for the tunnel and receive its traffic.
 - **IPv4 only.** The edge publishes no IPv6 port; publish no AAAA record.
 - **Deploy keys are printed once.** `katap deploy-key` prints a private key, so clear your terminal after saving it in GitHub.

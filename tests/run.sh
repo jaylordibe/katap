@@ -1397,11 +1397,6 @@ section "install.sh (a local repository stands in for GitHub)"
 ORIGIN="$WORK/origin"
 git init -q "$ORIGIN"
 gitc() { git -C "$ORIGIN" -c user.email=t@t -c user.name=t "$@"; }
-# Releases are tags signed with an SSH key; the installer trusts the keys it pins.
-ssh-keygen -q -t ed25519 -N '' -C release -f "$WORK/release-key"
-ssh-keygen -q -t ed25519 -N '' -C stranger -f "$WORK/stranger-key"
-printf 'release namespaces="git" %s\n' "$(cut -d' ' -f1-2 "$WORK/release-key.pub")" > "$WORK/release-signers"
-signed_tag() { local key="$1"; shift; gitc -c gpg.format=ssh -c user.signingkey="$key" tag -s "$@"; }
 mkdir -p "$ORIGIN/host"
 # Each release's own provision.sh records which release ran it.
 release_commit() {
@@ -1410,7 +1405,7 @@ release_commit() {
     echo "$1" > "$ORIGIN/VERSION"
     gitc add -A >/dev/null
     gitc commit -qm "$1"
-    signed_tag "$WORK/release-key" "$1" -m "$1"
+    gitc tag -a "$1" -m "$1"
 }
 for v in v1.0.0 v1.1.0 v1.2.0 v2.0.0 v1.3.0; do release_commit "$v"; done
 # A lightweight tag, as GitHub's "create a new tag" on a release makes.
@@ -1427,8 +1422,7 @@ INST="$WORK/inst"
 installs() {
     rm -f "$WORK/provisioned"
     env KATAP_REPO_URL="$ORIGIN" KATAP_API_URL="file://$API" KATAP_INSTALL_ROOT="$INST/katap" \
-        KATAP_RELEASE_FILE="$INST/release" KATAP_PROVISION="$WORK/provision-recorder" \
-        KATAP_SIGNERS_FILE="$INST/release-signers" KATAP_RELEASE_SIGNERS="$WORK/release-signers" bash "$REPO/install.sh" "$@"
+        KATAP_RELEASE_FILE="$INST/release" KATAP_PROVISION="$WORK/provision-recorder" bash "$REPO/install.sh" "$@"
 }
 tag_commit() { git -C "$ORIGIN" rev-parse "$1^{commit}"; }
 
@@ -1444,10 +1438,9 @@ check "…at exactly its tag's commit, detached" \
     bash -c "[ \"\$(git -C '$INST/katap' rev-parse HEAD)\" = '$(tag_commit v1.1.0)' ] && ! git -C '$INST/katap' symbolic-ref -q HEAD"
 check "…records the release" test "$(cat "$INST/release")" = "$(printf 'tag=v1.1.0\ncommit=%s' "$(tag_commit v1.1.0)")"
 check "…and hands over to that release's provision.sh with the passed options" test "$(cat "$WORK/provisioned")" = --no-harden-ssh
-check "…pinning the release-signing keys on this host" cmp -s "$WORK/release-signers" "$INST/release-signers"
 rm -f "$WORK/provisioned-by-release"
 env KATAP_REPO_URL="$ORIGIN" KATAP_API_URL="file://$API" KATAP_INSTALL_ROOT="$INST/katap" KATAP_RELEASE_FILE="$INST/release" \
-    KATAP_SIGNERS_FILE="$INST/release-signers" bash "$REPO/install.sh" --version v1.1.0 --no-harden-ssh >/dev/null 2>&1 || true
+    bash "$REPO/install.sh" --version v1.1.0 --no-harden-ssh >/dev/null 2>&1 || true
 check "…which is the checked-out release's own host/provision.sh" test "$(cat "$WORK/provisioned-by-release" 2>/dev/null)" = "v1.1.0 --no-harden-ssh"
 up_out="$(installs --version v1.2.0 2>&1)" && up_rc=0 || up_rc=$?
 check "running it again upgrades to a newer release" test "$up_rc" = 0
@@ -1491,36 +1484,8 @@ check "a new major version installs when it is named" installs --version v2.0.0
 refuses "an unnamed run never moves back across a major version either" "of another major version" installs
 refuses "going back to an earlier release is refused unless asked for" "pass --allow-downgrade" installs --version v1.2.0
 check "…and works when it is" installs --version v1.2.0 --allow-downgrade
-refuses "a lightweight tag carries no signature, so it never installs" "is a lightweight tag" installs --version v1.4.0
-# Signed, but by a key this host never pinned.
-echo v1.5.0 > "$ORIGIN/VERSION"; gitc commit -qam v1.5.0; signed_tag "$WORK/stranger-key" v1.5.0 -m v1.5.0
-refuses "a tag signed by a key this host does not trust is refused" "is not signed by a key in" installs --version v1.5.0
-# A real release's signed tag, published under another release's name.
-echo v1.6.0 > "$ORIGIN/VERSION"; gitc commit -qam v1.6.0; signed_tag "$WORK/release-key" v1.6.0 -m v1.6.0
-git -C "$ORIGIN" update-ref refs/tags/v1.7.0 "$(git -C "$ORIGIN" rev-parse refs/tags/v1.6.0)"
-refuses "a signed tag pushed under another release's name is refused" "says it is v1.6.0" installs --version v1.7.0
-check "…and those refusals left the release as it was" bash -c "grep -qxF tag=v1.2.0 '$INST/release'"
-# A release signed by the pinned key names the next key: the host pins it.
-printf 'next namespaces="git" %s\n' "$(cut -d' ' -f1-2 "$WORK/stranger-key.pub")" > "$ORIGIN/release-signers"
-echo v1.8.0 > "$ORIGIN/VERSION"; gitc add -A >/dev/null; gitc commit -qm v1.8.0; signed_tag "$WORK/release-key" v1.8.0 -m v1.8.0
-rotates() { installs --version v1.8.0 >/dev/null 2>&1 && grep -qF 'next namespaces' "$INST/release-signers"; }
-check "a release signed by the pinned key can rotate it: the host then pins the keys it names" rotates
-# A later release signed by the key now pinned, whose list holds no key: kept.
-printf '# no key here\n' > "$ORIGIN/release-signers"
-echo v1.9.0 > "$ORIGIN/VERSION"; gitc add -A >/dev/null; gitc commit -qm v1.9.0; signed_tag "$WORK/stranger-key" v1.9.0 -m v1.9.0
-keeps_keys() { installs --version v1.9.0 >/dev/null 2>&1 && grep -qF 'next namespaces' "$INST/release-signers"; }
-check "a release whose release-signers lists no key never replaces the pinned keys" keeps_keys
-refuses "a downgrade to a release signed by a retired key is refused" "is not signed by a key in" installs --version v1.8.0 --allow-downgrade
-export GNUPGHOME="$WORK/gnupg-tags"
-mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
-gpg --batch --passphrase '' --quick-gen-key 'tagger <t@t>' ed25519 sign never >/dev/null 2>&1
-echo v1.10.0 > "$ORIGIN/VERSION"; gitc commit -qam v1.10.0; gitc -c gpg.format=openpgp -c user.signingkey=t@t tag -s v1.10.0 -m v1.10.0
-refuses "a tag signed with OpenPGP instead of a pinned SSH key is refused" "is not signed with an SSH key" installs --version v1.10.0
-unset GNUPGHOME
-unpinned() { env KATAP_REPO_URL="$ORIGIN" KATAP_API_URL="file://$API" KATAP_INSTALL_ROOT="$WORK/inst-unpinned/katap" KATAP_RELEASE_FILE="$WORK/inst-unpinned/release" KATAP_SIGNERS_FILE="$WORK/inst-unpinned/release-signers" bash "$REPO/install.sh" --version v1.1.0; }
-refuses "an installer that pins no key installs nothing (no release can be verified)" "pins no release-signing key yet" unpinned
-check "the installer's pinned keys are the repository's release-signers file, line for line" \
-    bash -c "diff <(grep -vE '^(#|$)' '$REPO/release-signers' || true) <(awk \"/^RELEASE_SIGNERS='/ { on = 1; sub(/^RELEASE_SIGNERS='/, \\\"\\\") } on { last = sub(/'\\\$/, \\\"\\\"); print; if (last) exit }\" '$REPO/install.sh' | grep -v '^$' || true)"
+lightweight() { installs --version v1.4.0 >/dev/null 2>&1 && [ "$(git -C "$INST/katap" rev-parse HEAD)" = "$(tag_commit v1.4.0)" ]; }
+check "a lightweight tag, as GitHub's \"create a new tag\" makes, installs at its commit" lightweight
 head_before="$(git -C "$INST/katap" rev-parse HEAD)"; rec_before="$(cat "$INST/release")"
 refuses "a release older than the installer supports is refused" "older than this installer supports" installs --version v1.0.0
 check "…and that refusal changed nothing" unchanged "$head_before" "$rec_before"
@@ -1537,8 +1502,7 @@ lines="$(wc -l < "$REPO/install.sh")"
 for n in $(seq 1 "$((lines - 1))"); do
     head -n "$n" "$REPO/install.sh" > "$WORK/install-cut.sh"
     env KATAP_REPO_URL="$ORIGIN" KATAP_API_URL="file://$API" KATAP_INSTALL_ROOT="$INST/katap" \
-        KATAP_RELEASE_FILE="$INST/release" KATAP_PROVISION="$WORK/provision-recorder" \
-        KATAP_SIGNERS_FILE="$INST/release-signers" KATAP_RELEASE_SIGNERS="$WORK/release-signers" bash "$WORK/install-cut.sh" >/dev/null 2>&1 || true
+        KATAP_RELEASE_FILE="$INST/release" KATAP_PROVISION="$WORK/provision-recorder" bash "$WORK/install-cut.sh" >/dev/null 2>&1 || true
     if [ -e "$INST" ] || [ -e "$WORK/provisioned" ]; then cut_ran+=" $n"; rm -rf "$INST" "$WORK/provisioned"; fi
 done
 check "a download cut short at any line runs nothing" test -z "$cut_ran"
