@@ -11,8 +11,8 @@ In `katap.json` a preset takes only the common keys; the keys of
 |---|---|
 | [`spa`](#spa) | A single-page app (Angular, React, Vue) served as static files |
 | [`node-ssr`](#node-ssr) | A server-rendered app (Next.js, Nuxt, SvelteKit, Remix) on its own Node server |
-| [`nestjs-api-starter`](#nestjs-api-starter) | An API made from [jaylordibe/nestjs-api](https://github.com/jaylordibe/nestjs-api) |
-| [`laravel-api-starter`](#laravel-api-starter) | An API made from [jaylordibe/laravel-api](https://github.com/jaylordibe/laravel-api) |
+| [`nestjs-api-starter`](#nestjs-api-starter) | An API made from [jaylordibe/nestjs-api](https://github.com/jaylordibe/nestjs-api-starter) |
+| [`laravel-api-starter`](#laravel-api-starter) | An API made from [jaylordibe/laravel-api](https://github.com/jaylordibe/laravel-api-starter) |
 
 Any other image is a [`service`](projects-file.md#a-service-of-your-own). Each
 service's limits and capabilities are in [Container limits](reference.md#container-limits).
@@ -35,9 +35,9 @@ service's limits and capabilities are in [Container limits](reference.md#contain
 
 ## nestjs-api-starter
 
-For a repository made from [nestjs-api](https://github.com/jaylordibe/nestjs-api).
+For a repository made from [nestjs-api-starter](https://github.com/jaylordibe/nestjs-api-starter).
 An arbitrary NestJS image does not meet its contract, which is that repository's
-[deployment contract](https://github.com/jaylordibe/nestjs-api/blob/main/docs/deployment/README.md).
+[deployment contract](https://github.com/jaylordibe/nestjs-api-starter/blob/main/docs/deployment/README.md).
 
 - **Its images:** two from one `Dockerfile` and one commit: the runtime (the last stage), and the `migrate` target, pushed as `<image>-migrate`. The migrate image's command is the whole schema step: `prisma deploy`, then the RBAC sync. The API refuses to start while the RBAC catalog and the database disagree.
 - **Checks:** the healthcheck asks `/api/health/liveness`; the smoke check wants `/api/health/readiness` to answer `"status":"ok"`.
@@ -82,9 +82,9 @@ It creates the admin from `SEED_ADMIN_*` and an ordinary account from
 
 ## laravel-api-starter
 
-For a repository made from [laravel-api](https://github.com/jaylordibe/laravel-api).
+For a repository made from [laravel-api-starter](https://github.com/jaylordibe/laravel-api-starter).
 An arbitrary Laravel image does not meet its contract, which is that repository's
-[DEPLOYMENT.md](https://github.com/jaylordibe/laravel-api/blob/main/DEPLOYMENT.md).
+[DEPLOYMENT.md](https://github.com/jaylordibe/laravel-api-starter/blob/main/DEPLOYMENT.md).
 
 - **Its image:** one, built with its own `Dockerfile`; `APP_RUNTIME_MODE` chooses what each service runs. Build from commit `0077bff` or later: its nginx takes the client's address only from the addresses in `TRUSTED_PROXIES`, and refuses a `/0` network at start.
 - **Checks:** the healthcheck is the image's own; the smoke check wants `/api/health/ready` to answer `"status":"ready"`.
