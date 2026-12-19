@@ -9,8 +9,7 @@
 ## Layout
 
 ```text
-install.sh                     the one-line installer (served from main; installs a signed release)
-release-signers                the SSH keys that sign releases (docs/releasing.md)
+install.sh                     the one-line installer (served from main; installs a release)
 bin/katap                      the CLI (bash 5; runs on the server)
 action.yml, action/            the deploy action applications use
 edge/                          the shared Caddy: compose files, Caddyfile, modes/, edge.env (defaults)
@@ -36,7 +35,6 @@ On the server:
 | `/srv/edge/` | This server's `edge.env`, and in Cloudflare mode the tunnel's token (`cloudflared/tunnel.env`, 0600) |
 | `/etc/katap/katap.env` | Host settings: the backup remote, retention and time limits (each one is described in the file) |
 | `/etc/katap/release` | The installed release (`tag=`, `commit=`) |
-| `/etc/katap/release-signers` | The release-signing keys this server trusts ([Releasing Katap](releasing.md)) |
 
 ## The project contract
 

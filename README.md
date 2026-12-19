@@ -67,7 +67,7 @@ switches to the new release only once it is healthy.
 curl -fsSL https://raw.githubusercontent.com/jaylordibe/katap/main/install.sh | sudo bash
 ```
 
-It installs a signed release of Katap, then Docker, the firewall, swap, a
+It installs the latest release of Katap, then Docker, the firewall, swap, a
 `deploy` user, nightly backups, the shared Caddy edge and the `katap` command. It
 turns off SSH password login once your key login works ([Server access](docs/server-access.md)).
 It asks nothing. It ends with `provision: done. Next:`.
@@ -222,7 +222,7 @@ and check the host key: [Server access and identity](docs/server-access.md).
 - **Secrets are generated on the server,** once, mode 0600. They're never in git, nor in `katap.json`.
 - **A deploy key deploys one component.** It can't open a shell or touch another project.
 - **No GitHub credential is stored on the server.** A deploy pulls a private image with its own GitHub Actions token, which expires with the job.
-- **Releases are signed.** The installer installs only a release tag signed by a key the server trusts.
+- **Releases can't be swapped.** Release tags can't be moved or deleted, and a published release can't be changed.
 - **Katap automates nothing destructive:** it never drops volumes or regenerates keys. Your application's own forward migrations do run on every deploy.
 
 The full model, and what it doesn't protect against: [Security model](docs/security.md).
@@ -241,7 +241,7 @@ public issue.
 | [Server access and identity](docs/server-access.md) | Administrator SSH, host-key verification, sudo |
 | [Security model](docs/security.md) | What each control protects, and the known limits |
 | [Updating Katap](docs/updating.md) | Upgrading the server, moving the deploy step's pin, v2 to v3 |
-| [Releasing Katap](docs/releasing.md) | Signing release tags, rotating the signing key |
+| [Releasing Katap](docs/releasing.md) | Cutting a release, and how the repository protects it |
 | [Troubleshooting](docs/troubleshooting.md) | Each refusal, its cause, what to check |
 | [Running on Google Cloud](docs/gcp.md) | Firewall rules, SSH with OS Login, IAP |
 
